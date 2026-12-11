@@ -10,6 +10,93 @@ index b883996..84b67ba 100644
   "winit",
   "zakuro-common",
   "zakuro-core",
+diff --git a/crates/zakuro-core/src/cheats.rs b/crates/zakuro-core/src/cheats.rs
+index 1916d1a..e4e0c31 100644
+--- a/crates/zakuro-core/src/cheats.rs
++++ b/crates/zakuro-core/src/cheats.rs
+@@ -23,6 +23,8 @@ pub struct Cheat {
+     code: Vec<Option<Line>>,
+     /// one of zakuro's enhancements, not the player's, stays out of the cheat file
+     pub builtin: bool,
++    /// on but held back for now, like a battle cheat out of battle
++    pub paused: bool,
+     /// what an enhancement's code overwrote by addr, put back when it's turned off
+     /// a player's cheat keeps what it wrote like in Citra, free money stays free money
+     pub(crate) overwrote: BTreeMap<u32, Overwrote>,
+@@ -73,7 +75,7 @@ pub fn is_code(line: &str) -> bool {
+ impl Cheat {
+     pub fn new(name: &str, lines: Vec<String>, notes: Vec<String>) -> Cheat {
+         let code = lines.iter().map(|line| Line::parse(line)).collect();
+-        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, overwrote: BTreeMap::new() }
++        Cheat { name: name.to_owned(), enabled: false, notes, lines, code, builtin: false, paused: false, overwrote: BTreeMap::new() }
+     }
+ 
+     pub fn lines(&self) -> &[String] {
+@@ -215,7 +217,7 @@ pub fn run(system: &mut System) {
+             restore(system, &mut ranges, overwrote);
+         }
+         let cheat = &mut system.cheats[index];
+-        if cheat.enabled {
++        if cheat.enabled && !cheat.paused {
+             let code = std::mem::take(&mut cheat.code);
+             ranges.overwrote = cheat.builtin.then(|| std::mem::take(&mut cheat.overwrote));
+             execute(system, &code, pad, &mut ranges);
+diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
+index 5f4504b..6aafdb2 100644
+--- a/crates/zakuro-core/src/lib.rs
++++ b/crates/zakuro-core/src/lib.rs
+@@ -344,6 +344,51 @@ impl System {
+         FrameOutcome::Completed
+     }
+ 
++    /// runs a function of the game's to its return in the interpreter, between frames, like an interrupt would:
++    /// the registers are put back after, the stack it uses is below the running thread's, an svc stops it
++    /// (a function that'd wait or call the kernel isn't one to call this way), returns its r0
++    pub fn call_guest(&mut self, function: u32, args: &[u32], most: usize) -> Result<u32, String> {
++        const RETURN: u32 = 0xFFFF_FFF0;
++        let saved = self.cpu.clone();
++        let sp = (saved.regs[13].wrapping_sub(0x1000)) & !7;
++        for (index, &arg) in args.iter().take(4).enumerate() {
++            self.cpu.regs[index] = arg;
++        }
++        self.cpu.regs[13] = sp;
++        self.cpu.regs[14] = RETURN;
++        self.cpu.regs[15] = function & !1;
++        self.cpu.cpsr.thumb = function & 1 != 0;
++        let mut outcome = Err(format!("0x{function:08X} didn't return in {most} instructions"));
++        self.sync_gpu_for_cpu();
++        for _ in 0..most {
++            if self.cpu.regs[15] & !1 == RETURN {
++                outcome = Ok(self.cpu.regs[0]);
++                break;
++            }
++            if !self.memory.is_executable(self.cpu.regs[15]) {
++                outcome = Err(format!("0x{function:08X} branched to 0x{:08X}", self.cpu.regs[15]));
++                break;
++            }
++            match self.cpu.step(&mut self.memory) {
++                None => {}
++                Some(Exit::Supervisor(number)) => {
++                    outcome = Err(format!("0x{function:08X} called svc 0x{number:02X} at 0x{:08X}", self.cpu.regs[15]));
++                    break;
++                }
++                Some(other) => {
++                    outcome = Err(format!("0x{function:08X} stopped, {other:?}"));
++                    break;
++                }
++            }
++        }
++        self.memory.clear_gpu_sync();
++        let cycles = self.cpu.cycles;
++        self.cpu = saved;
++        // the time it took is the game's
++        self.cpu.cycles = cycles;
++        outcome
++    }
++
+     /// moves the machine one instr forward, doing any due scheduling first
+     pub fn step(&mut self, deadline: Option<u64>) -> StepOutcome {
+         if self.exited {
 diff --git a/crates/zakuro-core/src/services/fs.rs b/crates/zakuro-core/src/services/fs.rs
 index 0e0f752..69216f5 100644
 --- a/crates/zakuro-core/src/services/fs.rs
@@ -352,11 +439,140 @@ index 3dba1ab..9af8859 100644
 +        assert_eq!(gyroscope_raw([1, 2, 3]), [1, 3, -2]);
 +    }
  }
+diff --git a/crates/zakuro-gpu/shaders/present.frag b/crates/zakuro-gpu/shaders/present.frag
+index 9853395..3ea829d 100644
+--- a/crates/zakuro-gpu/shaders/present.frag
++++ b/crates/zakuro-gpu/shaders/present.frag
+@@ -60,7 +60,26 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
+     return sum / float(taps.x * taps.y);
+ }
+ 
++// a backdrop for the space around the screens (mode 3): the screen blurred a lot and darkened
++vec3 backdrop(sampler2D image, vec4 area, vec4 bounds) {
++    vec2 at = area.xy + uv * area.zw;
++    vec2 step = area.zw * 0.035;
++    vec3 sum = vec3(0.0);
++    for (int y = -3; y <= 3; y++) {
++        for (int x = -3; x <= 3; x++) {
++            sum += texture(image, clamp(at + vec2(x, y) * step, bounds.xy, bounds.zw)).rgb;
++        }
++    }
++    return sum / 49.0 * 0.4;
++}
++
+ void main() {
++#ifndef STEREO
++    if (crop.mode == 3) {
++        colour = vec4(backdrop(screen, crop.area, crop.bounds), 1.0);
++        return;
++    }
++#endif
+ #ifdef STEREO
+     vec3 left = shown(screen, crop.area, crop.bounds);
+     vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
+diff --git a/crates/zakuro-gpu/shaders/present.frag.spv b/crates/zakuro-gpu/shaders/present.frag.spv
+index 8bcc79ca182343873a025930528d8c31990fa983..1b5f807e433e70c4f8f8445bbfd78f5ddb258ef0 100644
+GIT binary patch
+literal 6984
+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
+
+literal 5096
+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
+
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
-index b60cb43..a5e7900 100644
+index b60cb43..eee978d 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
 +++ b/crates/zakuro-gpu/src/backend/mod.rs
-@@ -98,6 +98,29 @@ pub enum ScreenLayout {
+@@ -98,6 +98,58 @@ pub enum ScreenLayout {
      BottomOnly,
      /// the top screen big, the bottom one small at its lower right
      LargeTop,
@@ -381,12 +597,41 @@ index b60cb43..a5e7900 100644
 +    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = piece;
 +}
 +
++static BACKDROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// the space around the screens filled w/ them blurred and darkened, out to the window's left and right edges, instead of black
++pub fn set_backdrop(on: bool) {
++    BACKDROP.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn backdrop() -> bool {
++    BACKDROP.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// where the backdrops go: the leftmost screen's stretched to the window's left edge, the rightmost one's to its right,
++/// each the window's full height
++pub fn backdrops(places: &[(Viewport, Shown)], window_width: f32, window_height: f32) -> Vec<(Viewport, Shown)> {
++    let leftmost = places.iter().min_by(|a, b| a.0.x.total_cmp(&b.0.x));
++    let rightmost = places.iter().max_by(|a, b| (a.0.x + a.0.width).total_cmp(&(b.0.x + b.0.width)));
++    let (Some(&(left, left_shown)), Some(&(right, right_shown))) = (leftmost, rightmost) else { return Vec::new() };
++    if left_shown == right_shown {
++        let whole = Viewport { x: 0.0, y: 0.0, width: window_width, height: window_height };
++        return vec![(whole, left_shown)];
++    }
++    // the two meet between them
++    let middle = (left.x + left.width + right.x) / 2.0;
++    vec![
++        (Viewport { x: 0.0, y: 0.0, width: middle, height: window_height }, left_shown),
++        (Viewport { x: middle, y: 0.0, width: window_width - middle, height: window_height }, right_shown),
++    ]
++}
++
 +pub fn bottom_piece() -> Option<BottomPiece> {
 +    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
  }
  
  /// the orientation of both screens, north is up
-@@ -160,7 +183,7 @@ impl ScreenLayout {
+@@ -160,7 +212,7 @@ impl ScreenLayout {
          match self {
              ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
              ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
@@ -395,7 +640,7 @@ index b60cb43..a5e7900 100644
              ScreenLayout::BottomOnly => (320.0, 240.0),
              ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
          }
-@@ -171,6 +194,9 @@ impl ScreenLayout {
+@@ -171,6 +223,9 @@ impl ScreenLayout {
  /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
  pub const TOP_WIDTH: f32 = 400.0;
  
@@ -405,7 +650,7 @@ index b60cb43..a5e7900 100644
  /// the bottom screen's size next to the big top one, half the console's
  const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
  
-@@ -223,6 +249,21 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -223,6 +278,21 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
              })
          }
          ScreenLayout::TopOnly => None,
@@ -427,7 +672,7 @@ index b60cb43..a5e7900 100644
          ScreenLayout::BottomOnly => Some(Viewport {
              x: 0.0,
              y: 0.0,
-@@ -382,6 +423,16 @@ mod tests {
+@@ -382,6 +452,16 @@ mod tests {
          (viewport.x, viewport.y, viewport.width, viewport.height)
      }
  
@@ -445,10 +690,10 @@ index b60cb43..a5e7900 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
-index 2fac461..456826b 100644
+index 2fac461..689857c 100644
 --- a/crates/zakuro-gpu/src/backend/vulkan.rs
 +++ b/crates/zakuro-gpu/src/backend/vulkan.rs
-@@ -754,13 +754,25 @@ impl VulkanPresenter {
+@@ -754,17 +754,37 @@ impl VulkanPresenter {
                  vk::SubpassContents::INLINE,
              );
              // each screen's set and place in its image
@@ -481,8 +726,31 @@ index 2fac461..456826b 100644
                  }
              };
              let places = place(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right);
+-            for (viewport, shown) in places {
++            // the backdrops first, w/ the screens drawn over them
++            let behind = if super::backdrop() && self.stereo.mode == StereoMode::Off {
++                super::backdrops(&places, self.extent.width as f32, self.extent.height as f32)
++            } else {
++                Vec::new()
++            };
++            let count = behind.len();
++            for (number, (viewport, shown)) in behind.into_iter().chain(places).enumerate() {
++                let blurred = number < count;
+                 let index = match shown {
+                     Shown::Top | Shown::Both => 0,
+                     Shown::Bottom => 1,
+@@ -772,7 +792,8 @@ impl VulkanPresenter {
+                 };
+                 let Some((descriptor, area)) = crop(index) else { continue };
+                 let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
+-                constants.extend_from_slice(&self.filter.mode().to_le_bytes());
++                let mode = if blurred { 3 } else { self.filter.mode() };
++                constants.extend_from_slice(&mode.to_le_bytes());
+                 let (pipeline, layout, set) = if shown == Shown::Both {
+                     // then how the eyes show, and the right eye's place
+                     let Some((_, right)) = crop(2) else { continue };
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..8ba04da 100644
+index 2b4a1e9..64ef05e 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,11 +20,12 @@ pub mod shader;
@@ -495,7 +763,7 @@ index 2b4a1e9..8ba04da 100644
  pub use interpolation::Matches;
  use registers::*;
 -pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
-+pub use backend::{bottom_piece, layout, place, set_bottom_piece, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
++pub use backend::{backdrop, bottom_piece, layout, place, set_backdrop, set_bottom_piece, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
  pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
  #[cfg(feature = "vulkan")]
  pub use device::SharedDevice;
@@ -724,7 +992,7 @@ index d03c9ab..f7e663f 100644
  [target.'cfg(target_os = "macos")'.dependencies]
  # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong
 diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
-index c1278b1..cc082bc 100644
+index c1278b1..ea7c43e 100644
 --- a/crates/zakuro/src/cli.rs
 +++ b/crates/zakuro/src/cli.rs
 @@ -38,6 +38,8 @@ pub struct Options {
@@ -755,11 +1023,13 @@ index c1278b1..cc082bc 100644
      };
  
      let mut args = std::env::args().skip(1);
-@@ -155,6 +162,7 @@ pub fn parse() -> Result<Options, String> {
+@@ -155,6 +162,9 @@ pub fn parse() -> Result<Options, String> {
              "--focus-pad" => options.focus_pad = true,
              "--state-save" => options.state_save = Some(args.next().ok_or("--state-save needs a file")?),
              "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
 +            "--update" => options.update = Some(args.next().ok_or("--update needs a file")?),
++            // the file in the same argument, the way RecompLauncher passes it
++            arg if arg.starts_with("--update=") => options.update = Some(arg["--update=".len()..].to_owned()),
              "--fast-forward" => {
                  let times = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n >= 2);
                  options.fast_forward = Some(times.ok_or("--fast-forward takes a speed of 2 or more")?);
@@ -925,7 +1195,7 @@ index 0000000..55dde36
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..54dd896 100644
+index 301e984..bc9de99 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -936,15 +1206,24 @@ index 301e984..54dd896 100644
  mod cli;
  mod gamepad;
  mod gui;
-@@ -15,6 +16,7 @@ mod pro_controller;
+@@ -15,13 +16,15 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
++mod pad_panel;
 +mod smart_layout;
  mod zig;
  
  use std::path::{Path, PathBuf};
-@@ -69,6 +71,31 @@ pub fn run(linked: Option<Linked>) {
+ use std::time::{Duration, Instant};
+ 
+ use winit::application::ApplicationHandler;
+-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
++use winit::event::{ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+ use winit::keyboard::{KeyCode, PhysicalKey};
+ use winit::window::{Fullscreen, Window, WindowId};
+@@ -69,6 +72,70 @@ pub fn run(linked: Option<Linked>) {
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
      report::init();
  
@@ -963,8 +1242,47 @@ index 301e984..54dd896 100644
 +            }
 +        });
 +    }
-+    if (args.len() == 3 || args.len() == 4) && args[1] == "--recompile" {
-+        std::process::exit(match recompile::now(Path::new(&args[2]), args.get(3).map(Path::new)) {
++    // zakuro --romfs-dump <rom> <folder>: a dev tool, writes the game's own RomFS out to look into, never to share
++    if args.len() == 4 && args[1] == "--romfs-dump" {
++        fn walk(title: &zakuro_fs::Title, fs: &zakuro_fs::romfs::RomFs, dir: &zakuro_fs::romfs::DirEntry, out: &Path) -> std::io::Result<usize> {
++            std::fs::create_dir_all(out)?;
++            let mut count = 0;
++            for (_, file) in fs.files(dir) {
++                let data = title.read_romfs(&file, 0, file.data_size as usize).unwrap_or_default();
++                std::fs::write(out.join(&file.name), data)?;
++                count += 1;
++            }
++            for (_, sub) in fs.subdirs(dir) {
++                count += walk(title, fs, &sub, &out.join(&sub.name))?;
++            }
++            Ok(count)
++        }
++        let dump = |rom: &Path, out: &Path| -> Result<usize, String> {
++            let title = zakuro_fs::Title::load(rom).map_err(|e| e.to_string())?;
++            let fs = title.romfs.clone().ok_or("no romfs")?;
++            let root = fs.root().map_err(|e| e.to_string())?;
++            walk(&title, &fs, &root, out).map_err(|e| e.to_string())
++        };
++        std::process::exit(match dump(Path::new(&args[2]), Path::new(&args[3])) {
++            Ok(count) => {
++                println!("{count} files");
++                0
++            }
++            Err(error) => {
++                eprintln!("{error}");
++                1
++            }
++        });
++    }
++    // --recompile <game> [update] [--download-compiler], RecompLauncher's setup step
++    if args.get(1).is_some_and(|arg| arg == "--recompile") {
++        let download = args.iter().any(|arg| arg == "--download-compiler");
++        let files: Vec<&String> = args[2..].iter().filter(|arg| !arg.starts_with("--")).collect();
++        let Some(rom) = files.first() else {
++            eprintln!("zakuro: --recompile needs the game's file");
++            std::process::exit(2);
++        };
++        std::process::exit(match recompile::now(Path::new(rom.as_str()), files.get(1).map(|update| Path::new(update.as_str())), download) {
 +            Ok(()) => 0,
 +            Err(error) => {
 +                eprintln!("zakuro: recompiling failed, {error}");
@@ -976,15 +1294,20 @@ index 301e984..54dd896 100644
      let options = match cli::parse() {
          Ok(options) => options,
          Err(message) => {
-@@ -122,6 +149,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,7 +188,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         window: None,
          audio: None,
          mouse_down: false,
++        speed: 1,
++        fast_text: false,
++        talking: false,
++        finger: None,
          tilting_from: None,
 +        device_gyro: None,
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
          next_frame: Instant::now(),
-@@ -143,6 +171,11 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -143,6 +215,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          dlp_own: None,
          wireless_reboot: None,
          maximized_before_full_screen: false,
@@ -993,10 +1316,18 @@ index 301e984..54dd896 100644
 +        smart_next: None,
 +        bottom_off: false,
 +        right_stick_down: None,
++        pad_panel: pad_panel::PadPanel::default(),
++        context: pad_panel::Context::default(),
          resize_after_full_screen: false,
      };
  
-@@ -323,9 +356,75 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -320,12 +399,239 @@ fn paint_test_pattern(config: Config) -> System {
+ }
+ 
+ fn run_headless(system: &mut System, frames: u64) {
++    pad_panel::add_known(system);
++    let mut spot: Option<Result<Vec<u8>, String>> = None;
++    let mut exported = String::new();
      let start = Instant::now();
      let mut outcome = FrameOutcome::Completed;
      let mut ran = 0;
@@ -1011,8 +1342,20 @@ index 301e984..54dd896 100644
 +    let smart_on = std::env::var_os("ZAKURO_SMART").is_some();
 +    let mut smart = smart_layout::Smart::default();
 +    let script = std::env::var_os("ZAKURO_SCRIPT").map(|path| headless_script(Path::new(&path))).unwrap_or_default();
++    // ZAKURO_FAST_TEXT=1 presses A while people talk on the field, as the menu's fast text does
++    let fast_text = std::env::var_os("ZAKURO_FAST_TEXT").is_some();
++    let mut talking = false;
      for _ in 0..frames {
 +        let mut input = zakuro_core::services::hid::InputState::default();
++        if fast_text {
++            if ran % 3 == 0 {
++                talking = smart_layout::talking(&system.read_screen(zakuro_common::Screen::Bottom));
++            }
++            let context = pad_panel::Context::of(system);
++            if talking && context.gameplay && !context.battle && (ran + 1) % 8 < 2 {
++                input.buttons |= zakuro_core::services::hid::PadState::A;
++            }
++        }
 +        for step in script.iter().filter(|step| ran >= step.0 && ran < step.0 + step.1) {
 +            input.buttons |= step.2;
 +            if step.3.is_some() {
@@ -1024,6 +1367,131 @@ index 301e984..54dd896 100644
 +        system.set_input(input);
          outcome = system.run_frame();
          ran += 1;
++        let context = pad_panel::Context::of(system);
++        pad_panel::gate(system, context);
++        // ZAKURO_EXPORTS=file writes every loaded module's exported symbols, when the modules change
++        let names: String = system.cro.modules.iter().map(|module| module.name.as_str()).collect::<Vec<_>>().join(",");
++        if names != exported {
++            exported = names;
++            if let Ok(file) = std::env::var("ZAKURO_EXPORTS") {
++                use std::io::Write as _;
++                if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
++                    let _ = writeln!(out, "# frame {ran}");
++                    let mut all: Vec<(String, u32, String)> = Vec::new();
++                    for module in &system.cro.modules {
++                        all.extend(module.exports.iter().map(|(name, &addr)| (module.name.clone(), addr, name.clone())));
++                    }
++                    all.sort_by_key(|entry| entry.1);
++                    for (module, addr, name) in all {
++                        let _ = writeln!(out, "{addr:08X} {module} {name}");
++                    }
++                }
++            }
++        }
++        // ZAKURO_MEMDUMP=frame:addr:len:file;... writes memory to files at given frames, a frame of 0 means every ZAKURO_DUMP_EVERY
++        if let Ok(dumps) = std::env::var("ZAKURO_MEMDUMP") {
++            for spec in dumps.split(';') {
++                let parts: Vec<&str> = spec.split(':').collect();
++                let [at, addr, len, file] = parts[..] else { continue };
++                let (Ok(at), Ok(addr), Ok(len)) = (at.parse::<u64>(), u32::from_str_radix(addr, 16), u32::from_str_radix(len, 16)) else { continue };
++                if at == ran || (at == 0 && ran % every == 0) {
++                    let mut raw = vec![0u8; len as usize];
++                    system.memory.read_bytes(addr, &mut raw);
++                    let file = if at == 0 { file.replace("{}", &format!("{ran:06}")) } else { file.to_owned() };
++                    let _ = std::fs::write(&file, &raw);
++                }
++            }
++        }
++        // ZAKURO_SAVE_STATE=frame:file saves a state, ZAKURO_LOAD_STATE=file starts from one at the first frame
++        if let Some((at, file)) = std::env::var("ZAKURO_SAVE_STATE").ok().and_then(|v| {
++            let (a, b) = v.split_once(':')?;
++            Some((a.parse::<u64>().ok()?, b.to_owned()))
++        }) {
++            if ran == at {
++                match system.save_state() {
++                    Ok(bytes) => {
++                        let _ = std::fs::write(&file, bytes);
++                        println!("frame {ran}: state saved to {file}");
++                    }
++                    Err(error) => println!("frame {ran}: state not saved, {error}"),
++                }
++            }
++        }
++        if ran == 1 {
++            if let Ok(file) = std::env::var("ZAKURO_LOAD_STATE") {
++                match std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| system.load_state(&bytes).map_err(|e| e.to_string())) {
++                    Ok(()) => println!("frame {ran}: state loaded from {file}"),
++                    Err(error) => println!("frame {ran}: state not loaded, {error}"),
++                }
++            }
++        }
++        // ZAKURO_POKE=frame@addr>off:hexbytes;... writes bytes, addr chains like ZAKURO_PEEK's
++        if let Ok(pokes) = std::env::var("ZAKURO_POKE") {
++            for poke in pokes.split(';') {
++                let Some((at, rest)) = poke.split_once('@') else { continue };
++                let Some((chain, bytes)) = rest.split_once(':') else { continue };
++                if at.parse::<u64>().ok() != Some(ran) {
++                    continue;
++                }
++                let mut steps = chain.split('>');
++                let Ok(mut addr) = u32::from_str_radix(steps.next().unwrap_or(""), 16) else { continue };
++                for step in steps {
++                    let mut word = [0u8; 4];
++                    system.memory.read_bytes(addr, &mut word);
++                    addr = u32::from_le_bytes(word).wrapping_add(u32::from_str_radix(step, 16).unwrap_or(0));
++                }
++                let data: Vec<u8> = (0..bytes.len() / 2).filter_map(|i| u8::from_str_radix(&bytes[i * 2..i * 2 + 2], 16).ok()).collect();
++                system.memory.write_bytes(addr, &data);
++                println!("frame {ran}: poked {} bytes at {addr:08X}", data.len());
++            }
++        }
++        // ZAKURO_VCALL=frame:slot:arg:arg:arg calls a FieldSystem virtual function
++        if let Ok(spec) = std::env::var("ZAKURO_VCALL") {
++            let parts: Vec<u32> = spec.split(':').filter_map(|part| u32::from_str_radix(part.trim_start_matches("0x"), 16).ok()).collect();
++            if parts.len() >= 2 && u64::from(parts[0]) == ran {
++                println!("frame {ran}: field slot {} {:X?}: {:X?}", parts[1], &parts[2..], pad_panel::call_field(system, parts[1], &parts[2..]));
++            }
++        }
++        // ZAKURO_SPOT=frame:index jumps to a test spot the way the menu does
++        if let Some((at, index)) = std::env::var("ZAKURO_SPOT").ok().and_then(|v| {
++            let (a, b) = v.split_once(':')?;
++            Some((a.parse::<u64>().ok()?, b.parse::<usize>().ok()?))
++        }) {
++            if ran == at {
++                let id = system.title.as_ref().map_or(0, |title| title.program_id());
++                if let Some(spot) = pad_panel::test_spots(id).get(index) {
++                    println!("frame {ran}: test spot {}: {:?}", spot.name, pad_panel::go(system, spot));
++                }
++            }
++        }
++        // ZAKURO_GIANT=frame:number starts a giant battle from the field
++        if let Some((at, number)) = std::env::var("ZAKURO_GIANT").ok().and_then(|v| {
++            let (a, b) = v.split_once(':')?;
++            Some((a.parse::<u64>().ok()?, b.parse::<u32>().ok()?))
++        }) {
++            if ran == at {
++                println!("frame {ran}: giant battle {number}: {:?}", pad_panel::start_giant_battle(system, number));
++            }
++        }
++        // ZAKURO_SPOT_TEST=save,load saves a test spot at one frame and goes back to it at the other
++        if let Some((save_at, load_at)) = std::env::var("ZAKURO_SPOT_TEST").ok().and_then(|test| {
++            let (a, b) = test.split_once(',')?;
++            Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
++        }) {
++            if ran == save_at {
++                spot = Some(system.save_state());
++                println!("frame {ran}: spot saved at {} ({})", pad_panel::place(system), if spot.as_ref().is_some_and(Result::is_ok) { "ok" } else { "FAILED" });
++            }
++            if ran == load_at {
++                match spot.take() {
++                    Some(Ok(bytes)) => match system.load_state(&bytes) {
++                        Ok(()) => println!("frame {ran}: went back to the spot, now at {}", pad_panel::place(system)),
++                        Err(error) => println!("frame {ran}: going back FAILED, {error}"),
++                    },
++                    other => println!("frame {ran}: no spot to go back to {:?}", other.map(|r| r.map(|b| b.len()))),
++                }
++            }
++        }
 +        let modules = system.cro.modules.iter().map(|module| module.name.as_str()).collect::<Vec<_>>().join(",");
 +        if modules != modules_before {
 +            println!("frame {ran}: modules [{modules}]");
@@ -1060,6 +1528,27 @@ index 301e984..54dd896 100644
 +            let path = dir.join(format!("{ran:06}_view.png"));
 +            let _ = image::save_buffer(&path, &shown, width, height, image::ExtendedColorType::Rgba8);
 +        }
++        // ZAKURO_PEEK=addr:bytes,... prints memory every ZAKURO_DUMP_EVERY frames
++        if let Some(peek) = std::env::var("ZAKURO_PEEK").ok().filter(|_| ran % every == 0) {
++            let mut line = format!("frame {ran}: peek");
++            for spot in peek.split(',') {
++                let (addr, len) = spot.split_once(':').unwrap_or((spot, "4"));
++                // a>b>c follows pointers: the word at a, plus b, the word there, plus c
++                let mut steps = addr.split('>');
++                let Ok(mut at) = u32::from_str_radix(steps.next().unwrap_or("").trim_start_matches("0x"), 16) else { continue };
++                for step in steps {
++                    let mut word = [0u8; 4];
++                    system.memory.read_bytes(at, &mut word);
++                    at = u32::from_le_bytes(word).wrapping_add(u32::from_str_radix(step, 16).unwrap_or(0));
++                }
++                let (Ok(addr), Ok(len)) = (Ok::<u32, ()>(at), len.parse::<u32>()) else { continue };
++                let mut raw = vec![0u8; len as usize];
++                system.memory.read_bytes(addr, &mut raw);
++                let bytes: Vec<String> = raw.iter().map(|byte| format!("{byte:02X}")).collect();
++                line += &format!(" {addr:08X}=[{}]", bytes.join(" "));
++            }
++            println!("{line}");
++        }
 +        if let Some(dir) = dump.as_ref().filter(|_| ran % every == 0) {
 +            for (screen, name) in [(zakuro_common::Screen::Top, "top"), (zakuro_common::Screen::Bottom, "bottom")] {
 +                let pixels = system.read_screen(screen);
@@ -1072,7 +1561,7 @@ index 301e984..54dd896 100644
          if outcome != FrameOutcome::Completed {
              break;
          }
-@@ -345,6 +444,44 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -345,6 +651,44 @@ fn run_headless(system: &mut System, frames: u64) {
      }
  }
  
@@ -1117,7 +1606,7 @@ index 301e984..54dd896 100644
  /// a game being played
  struct Running {
      system: System,
-@@ -394,6 +531,8 @@ struct App {
+@@ -394,6 +738,8 @@ struct App {
      settings: Settings,
      /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
      active: Settings,
@@ -1126,7 +1615,22 @@ index 301e984..54dd896 100644
      linked: Option<Linked>,
      /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
      overlay: Option<Box<dyn GameOverlay>>,
-@@ -467,6 +606,14 @@ struct App {
+@@ -425,6 +771,14 @@ struct App {
+     top_shape: settings::TopShape,
+     /// the left button is down, and where the pointer is, in window pixels
+     mouse_down: bool,
++    /// the game's speed picked in the controller's menu, 1, 2 or 4 times
++    speed: u32,
++    /// presses A for the player and hurries along while people talk on the field
++    fast_text: bool,
++    /// someone talking, as the bottom screen last looked
++    talking: bool,
++    /// the finger touching the screen, a touch screen's own id for it
++    finger: Option<u64>,
+     /// where the pointer was when the right button went down, it tilts the console while held
+     tilting_from: Option<(f32, f32)>,
+     cursor: (f32, f32),
+@@ -467,6 +821,18 @@ struct App {
      wireless_reboot: Option<[u8; 16]>,
      /// the window was maximized when it went full screen, leaving full screen brings that back
      maximized_before_full_screen: bool,
@@ -1138,10 +1642,14 @@ index 301e984..54dd896 100644
 +    /// the smart layout's bottom screen turned off, by holding the right stick in, and when it went down
 +    bottom_off: bool,
 +    right_stick_down: Option<Instant>,
++    /// the controller's menu, X held opens it: cheats, and test spots
++    pad_panel: pad_panel::PadPanel,
++    /// what the game's doing, by its modules, updated every few frames
++    context: pad_panel::Context,
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -547,7 +694,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +913,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -1150,7 +1658,37 @@ index 301e984..54dd896 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -701,9 +848,15 @@ impl App {
+@@ -614,6 +980,29 @@ impl ApplicationHandler for App {
+                 self.touch();
+                 self.tilt();
+             }
++            // a finger on a touch screen touches the bottom screen like the left button does, the first finger down counts
++            WindowEvent::Touch(Touch { phase, location, id, .. }) => {
++                let position = (location.x as f32, location.y as f32);
++                match phase {
++                    TouchPhase::Started if self.finger.is_none() => {
++                        self.finger = Some(id);
++                        self.cursor = position;
++                        self.mouse_down = !self.pointer_taken(consumed);
++                        self.touch();
++                    }
++                    TouchPhase::Moved if self.finger == Some(id) => {
++                        self.cursor = position;
++                        self.touch();
++                    }
++                    TouchPhase::Ended | TouchPhase::Cancelled if self.finger == Some(id) => {
++                        self.finger = None;
++                        self.cursor = position;
++                        self.mouse_down = false;
++                        self.touch();
++                    }
++                    _ => {}
++                }
++            }
+             WindowEvent::RedrawRequested => self.step(event_loop),
+             _ => {}
+         }
+@@ -701,9 +1090,18 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -1158,7 +1696,10 @@ index 301e984..54dd896 100644
 +        // the smart layout starts over w/ each game
 +        self.smart = smart_layout::Smart::default();
 +        self.smart_next = None;
++        self.pad_panel = pad_panel::PadPanel::default();
++        self.context = pad_panel::Context::default();
 +        zakuro_gpu::set_bottom_piece(None);
++        zakuro_gpu::set_backdrop(false);
          let started = self.start_game(path);
          if started.is_err() {
              self.active = self.settings.clone();
@@ -1166,7 +1707,7 @@ index 301e984..54dd896 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +877,10 @@ impl App {
+@@ -724,6 +1122,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -1177,7 +1718,16 @@ index 301e984..54dd896 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -810,6 +967,7 @@ impl App {
+@@ -753,6 +1155,8 @@ impl App {
+             .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
+             .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+             .unwrap_or_default();
++        let mut system = system;
++        pad_panel::add_known(&mut system);
+         let mut game = Running::new(system, path.to_owned(), name);
+         game.replay = replay;
+         if let Some(record) = record {
+@@ -810,6 +1214,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -1185,7 +1735,7 @@ index 301e984..54dd896 100644
          self.apply_layout();
      }
  
-@@ -822,6 +980,7 @@ impl App {
+@@ -822,6 +1227,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -1193,7 +1743,7 @@ index 301e984..54dd896 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1022,10 @@ impl App {
+@@ -863,6 +1269,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -1204,7 +1754,7 @@ index 301e984..54dd896 100644
                  _ => {}
              }
          }
-@@ -882,12 +1045,36 @@ impl App {
+@@ -882,12 +1292,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -1222,7 +1772,32 @@ index 301e984..54dd896 100644
 +                self.menus.toast = Some((if self.inset { "Both screens" } else { "Screens follow the game" }.to_owned(), Instant::now()));
 +            }
 +        }
++        // X held half a second opens the controller's menu, during gameplay
++        if let Some(down) = self.pad_panel.x_down {
++            if !self.gamepads.holding(gilrs::Button::West) {
++                self.pad_panel.x_down = None;
++            } else if down.elapsed() >= pad_panel::HOLD {
++                self.pad_panel.x_down = None;
++                if self.context.gameplay {
++                    self.pad_panel.show();
++                    self.keyboard.release();
++                } else {
++                    self.menus.toast = Some(("Cheats open during gameplay".to_owned(), Instant::now()));
++                }
++            }
++        }
          for button in self.gamepads.poll() {
++            if self.pad_panel.open && self.menus.rebinding_pad.is_none() && button != gilrs::Button::Mode {
++                let rows = self.panel_rows(self.pad_panel.tab).len();
++                if let Some(press) = self.pad_panel.button(button, rows) {
++                    self.panel_press(press);
++                }
++                continue;
++            }
++            if button == gilrs::Button::West && self.game.is_some() && !self.menus.over_game() {
++                // a tap goes to the game like always, held it opens the menu
++                self.pad_panel.x_down = Some(Instant::now());
++            }
              if let Some(index) = self.menus.rebinding_pad.take() {
                  if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
                      *bound = button;
@@ -1241,7 +1816,7 @@ index 301e984..54dd896 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1082,17 @@ impl App {
+@@ -895,6 +1354,17 @@ impl App {
          }
      }
  
@@ -1259,7 +1834,7 @@ index 301e984..54dd896 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1102,10 @@ impl App {
+@@ -904,7 +1374,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -1271,7 +1846,7 @@ index 301e984..54dd896 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1116,16 @@ impl App {
+@@ -915,12 +1388,16 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -1289,7 +1864,7 @@ index 301e984..54dd896 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1174,7 @@ impl App {
+@@ -969,6 +1446,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -1297,7 +1872,7 @@ index 301e984..54dd896 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1242,12 @@ impl App {
+@@ -1036,6 +1514,12 @@ impl App {
          }
      }
  
@@ -1310,7 +1885,7 @@ index 301e984..54dd896 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1261,9 @@ impl App {
+@@ -1049,8 +1533,9 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -1321,7 +1896,7 @@ index 301e984..54dd896 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,9 +1566,9 @@ impl App {
+@@ -1353,11 +1838,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -1331,9 +1906,25 @@ index 301e984..54dd896 100644
 -        let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
 +        let trigger = [gilrs::Button::RightTrigger2].into_iter().find(|&button| free(button));
          let pad = self.focused || !self.options.focus_pad;
-         let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+-        let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
++        let held = self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger)));
++        // fast text hurries thru the talking at 4 times
++        let hurry = self.fast_text && self.talking && self.context.gameplay && !self.context.battle;
++        let speed = if hurry { self.speed.max(4) } else { self.speed };
++        let fast = playing && (held || speed > 1);
          if fast {
-@@ -1424,7 +1637,12 @@ impl App {
+             // the output waits out fast forward instead of running dry
+             if let Some(audio) = &self.audio {
+@@ -1385,7 +1874,7 @@ impl App {
+ 
+         self.next_frame += FRAME_TIME;
+         if fast {
+-            self.next_frame = match self.options.fast_forward {
++            self.next_frame = match if held { self.options.fast_forward } else { Some(speed) } {
+                 // n frames in one frame's time, never more than a frame behind
+                 Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
+                 // nothing to wait for
+@@ -1424,7 +1913,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -1347,7 +1938,7 @@ index 301e984..54dd896 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1661,82 @@ impl App {
+@@ -1443,19 +1937,97 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -1377,6 +1968,7 @@ index 301e984..54dd896 100644
 +    fn apply_view(&mut self, view: smart_layout::View) {
 +        log::info!("smart layout: {}", view.name);
 +        zakuro_gpu::set_bottom_piece(view.piece);
++        zakuro_gpu::set_backdrop(view.backdrop);
 +        let width = if view.wide { self.active.top_shape.width() } else { zakuro_gpu::backend::TOP_WIDTH };
 +        let aspect = if view.wide && self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
 +        zakuro_gpu::widescreen::set_aspect(aspect);
@@ -1394,6 +1986,8 @@ index 301e984..54dd896 100644
              Some(replay) => replay.input(game.frame),
              // with --focus-pad, a window in front of the game keeps the controller
              None if self.options.focus_pad && !self.focused => self.keyboard.state(),
++            // the controller drives the cheats menu while it's open, not the game
++            None if self.pad_panel.open => self.keyboard.state(),
              None => self.gamepads.apply(self.keyboard.state()),
          };
          game.frame += 1;
@@ -1417,8 +2011,20 @@ index 301e984..54dd896 100644
          if let Some(recorder) = &mut game.recorder {
              recorder.record(input);
          }
++        // fast text presses A for a couple of frames out of every 8 while people talk on the field
++        if self.fast_text && self.talking && self.context.gameplay && !self.context.battle && game.frame % 8 < 2 {
++            input.buttons |= zakuro_core::services::hid::PadState::A;
++        }
          game.system.set_input(input);
          let outcome = game.system.run_frame();
++        // every frame, so a battle cheat never runs a frame into the field after a battle
++        self.context = pad_panel::Context::of(&game.system);
++        pad_panel::gate(&mut game.system, self.context);
++        if self.fast_text && game.frame % 3 == 0 {
++            self.talking = smart_layout::talking(&game.system.read_screen(zakuro_common::Screen::Bottom));
++        } else if !self.fast_text {
++            self.talking = false;
++        }
 +        if self.active.smart_layout && game.frame % 6 == 0 {
 +            let modules: Vec<String> = game.system.cro.modules.iter().map(|module| module.name.clone()).collect();
 +            let modules: Vec<&str> = modules.iter().map(String::as_str).collect();
@@ -1431,6 +2037,294 @@ index 301e984..54dd896 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
+@@ -1611,6 +2183,11 @@ impl App {
+     fn save_state(&mut self) {
+         let slot = self.menus.slot;
+         let Some(path) = self.state_path(slot) else { return };
++        self.save_state_to(path, format!("slot {slot}"));
++    }
++
++    /// saves the running game's state to a file, named in what's told the player
++    fn save_state_to(&mut self, path: PathBuf, slot: String) {
+         let Some(game) = &mut self.game else { return };
+         let started = Instant::now();
+         let saved = game.system.save_state().and_then(|bytes| {
+@@ -1622,6 +2199,8 @@ impl App {
+         });
+         match saved {
+             Ok(()) => {
++                let place = pad_panel::place(&game.system);
++                let _ = std::fs::write(path.with_extension("txt"), place);
+                 log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
+                 self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
+             }
+@@ -1635,17 +2214,22 @@ impl App {
+     fn load_state(&mut self) {
+         let slot = self.menus.slot;
+         let Some(path) = self.state_path(slot) else { return };
++        self.load_state_from(path, format!("Slot {slot}"));
++    }
++
++    /// loads the running game's state from a file, named in what's told the player
++    fn load_state_from(&mut self, path: PathBuf, slot: String) {
+         let Some(game) = &mut self.game else { return };
+         let loaded = std::fs::read(&path)
+             .map_err(|error| match error.kind() {
+-                std::io::ErrorKind::NotFound => format!("Slot {slot} has no state saved."),
++                std::io::ErrorKind::NotFound => format!("{slot} has no state saved."),
+                 _ => format!("The state could not be read, {error}"),
+             })
+             .and_then(|bytes| game.system.load_state(&bytes).map_err(|error| format!("The state could not be loaded, {error}.")));
+         match loaded {
+             Ok(()) => {
+                 log::info!("loaded the state from {}", path.display());
+-                self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
++                self.menus.toast = Some((format!("Loaded {}", slot.to_lowercase()), Instant::now()));
+                 self.menus.menu_open = false;
+                 // the overlay's line was about the memory b4, the next frame gives the one about the state
+                 self.overlay_corner = None;
+@@ -1658,6 +2242,215 @@ impl App {
+         self.next_frame = Instant::now();
+     }
+ 
++    /// the cheats the controller's menu lists, the player's, by their place in the game's list
++    fn panel_cheats(&self) -> Vec<usize> {
++        let Some(game) = &self.game else { return Vec::new() };
++        game.system.cheats.iter().enumerate().filter(|(_, cheat)| !cheat.builtin).map(|(index, _)| index).collect()
++    }
++
++    /// the save state taken right b4 a jump to a test spot
++    fn back_path(&self) -> Option<PathBuf> {
++        Some(self.state_path(0)?.with_file_name("before-test-spot.state"))
++    }
++
++    /// the running game's own settings, made when it has none yet, the display tab changes them
++    fn own_settings(&mut self) -> Option<&mut settings::GameSettings> {
++        let id = self.program_id()?;
++        Some(self.settings.per_game.entry(settings::game_key(id)).or_default())
++    }
++
++    /// the rows of a tab of the controller's menu
++    fn panel_rows(&self, tab: pad_panel::Tab) -> Vec<pad_panel::Row> {
++        use pad_panel::{Row, Tab};
++        let on = |yes: bool| Some(if yes { "On" } else { "Off" }.to_owned());
++        let Some(game) = &self.game else { return Vec::new() };
++        match tab {
++            Tab::Cheats => [
++                Row::new("Game speed", Some(format!("{}x", self.speed)), "Everything runs faster, sound off while it does. Left and right change it."),
++                Row::new("Fast text", on(self.fast_text), "Presses A for you and runs at 4x while people talk or subtitles show. Picks the first answer in questions."),
++            ]
++            .into_iter()
++            .chain(self
++                .panel_cheats()
++                .into_iter()
++                .map(|index| &game.system.cheats[index])
++                .map(|cheat| {
++                    let state = match (cheat.enabled, cheat.paused) {
++                        (true, true) => "On, next battle",
++                        (true, false) => "On",
++                        _ => "Off",
++                    };
++                    Row::new(cheat.name.clone(), Some(state.to_owned()), cheat.notes.join(" "))
++                }))
++                .collect(),
++            Tab::Display => vec![
++                Row::new("Smart layout", on(self.active.smart_layout), "Screens follow the game: map, subtitles, battles, giant battles."),
++                Row::new("Layout", Some(self.active.layout.name().to_owned()), "Used when the smart layout is off."),
++                Row::new("Top screen shape", Some(self.active.top_shape.name().to_owned()), "16:9 fills a wide screen."),
++                Row::new("Widescreen 3D", on(self.active.widescreen_3d), "The game's 3D drawn wide instead of stretched."),
++                Row::new("Bottom screen", on(!self.bottom_off), "Off hides it in the smart layout. Same as holding the right stick."),
++                Row::new("Both screens", on(self.inset), "Side by side in the smart layout. Same as clicking the right stick."),
++                Row::new("Show FPS", on(self.settings.show_fps), ""),
++            ],
++            Tab::TestSpots => {
++                let id = self.program_id().unwrap_or(0);
++                let spots = pad_panel::test_spots(id);
++                if spots.is_empty() {
++                    return Vec::new();
++                }
++                let back = self.back_path().and_then(|path| std::fs::metadata(path).ok()?.modified().ok()).map(ago);
++                let mut rows = vec![Row::new("Back to before the last jump", Some(back.unwrap_or_else(|| "none yet".to_owned())), "Every jump saves the moment before it first.")];
++                rows.extend(spots.iter().map(|spot| Row::new(spot.name, None, spot.note)));
++                rows
++            }
++            Tab::SaveStates => {
++                let mut rows = vec![Row::new("Save here", Some(format!("slot {}", self.menus.slot)), "D-pad left and right pick the slot, A saves.")];
++                for slot in 1..=9u8 {
++                    let about = self.state_path(slot).and_then(|path| {
++                        let when = std::fs::metadata(&path).ok()?.modified().ok().map(ago)?;
++                        let place = std::fs::read_to_string(path.with_extension("txt")).unwrap_or_default();
++                        Some(if place.is_empty() { when } else { format!("{place}, {when}") })
++                    });
++                    rows.push(Row::new(format!("Load slot {slot}"), Some(about.unwrap_or_else(|| "empty".to_owned())), ""));
++                }
++                rows
++            }
++        }
++    }
++
++    /// does what the controller's menu was asked
++    fn panel_press(&mut self, press: pad_panel::Press) {
++        use pad_panel::{Press, Tab};
++        let (tab, row, step) = match press {
++            Press::Close => return,
++            Press::Pick(tab, row) => (tab, row, 0),
++            Press::Change(tab, row, step) => (tab, row, step),
++        };
++        let cycle = |at: usize, count: usize| ((at as i32 + if step == 0 { 1 } else { step }).rem_euclid(count as i32)) as usize;
++        match tab {
++            Tab::Cheats if row == 0 => {
++                const SPEEDS: [u32; 3] = [1, 2, 4];
++                let at = SPEEDS.iter().position(|&speed| speed == self.speed).unwrap_or(0);
++                self.speed = SPEEDS[cycle(at, SPEEDS.len())];
++                self.menus.toast = Some((format!("Game speed {}x", self.speed), Instant::now()));
++            }
++            Tab::Cheats if row == 1 => {
++                self.fast_text = !self.fast_text;
++                self.menus.toast = Some((format!("Fast text {}", if self.fast_text { "on" } else { "off" }), Instant::now()));
++            }
++            Tab::Cheats => {
++                let Some(&index) = self.panel_cheats().get(row - 2) else { return };
++                let Some(game) = &mut self.game else { return };
++                let cheat = &mut game.system.cheats[index];
++                cheat.enabled = !cheat.enabled;
++                let text = format!("{} {}", cheat.name, if cheat.enabled { "on" } else { "off" });
++                log::info!("cheat {text}");
++                self.menus.toast = Some((text, Instant::now()));
++                self.save_cheats();
++            }
++            Tab::Display => {
++                match row {
++                    0 => {
++                        let smart = !self.active.smart_layout;
++                        if let Some(own) = self.own_settings() {
++                            own.smart_layout = Some(smart);
++                        }
++                        // back to the plain layout, or the smart one starting over
++                        self.smart = smart_layout::Smart::default();
++                        self.smart_next = None;
++                        zakuro_gpu::set_bottom_piece(None);
++                        zakuro_gpu::set_backdrop(false);
++                    }
++                    1 => {
++                        let all = Screens::ALL;
++                        let at = all.iter().position(|&layout| layout == self.active.layout).unwrap_or(0);
++                        let layout = all[cycle(at, all.len())];
++                        if let Some(own) = self.own_settings() {
++                            own.layout = Some(layout);
++                        }
++                    }
++                    2 => {
++                        let all = settings::TopShape::ALL;
++                        let at = all.iter().position(|&shape| shape == self.active.top_shape).unwrap_or(0);
++                        let shape = all[cycle(at, all.len())];
++                        if let Some(own) = self.own_settings() {
++                            own.top_shape = Some(shape);
++                        }
++                        self.smart_next = None;
++                    }
++                    3 => self.settings.widescreen_3d = !self.settings.widescreen_3d,
++                    4 => self.bottom_off = !self.bottom_off,
++                    5 => self.inset = !self.inset,
++                    6 => self.settings.show_fps = !self.settings.show_fps,
++                    _ => return,
++                }
++                self.apply_settings();
++                // the smart layout's view drawn again w/ what changed
++                if self.active.smart_layout {
++                    if let Some(view) = self.smart.shown {
++                        self.apply_view(view);
++                    }
++                } else {
++                    zakuro_gpu::set_bottom_piece(None);
++                    zakuro_gpu::set_backdrop(false);
++                    let screens = self.screens();
++                    let orientation = self.orientation.screen_orientation();
++                    let width = self.active.top_shape.width();
++                    if let Some(backend) = &mut self.backend {
++                        backend.set_layout(screens);
++                        backend.set_orientation(orientation);
++                        backend.set_top_width(width);
++                    }
++                }
++            }
++            Tab::TestSpots => {
++                if step != 0 {
++                    return;
++                }
++                if row == 0 {
++                    let Some(path) = self.back_path() else { return };
++                    self.load_state_from(path, "The moment before the last jump".to_owned());
++                    self.pad_panel.open = false;
++                    return;
++                }
++                let id = self.program_id().unwrap_or(0);
++                let Some(spot) = pad_panel::test_spots(id).get(row - 1) else { return };
++                // the moment b4, to come back to if the spot goes wrong
++                if let Some(path) = self.back_path() {
++                    self.save_state_to(path, "the moment before the jump".to_owned());
++                }
++                let Some(game) = &mut self.game else { return };
++                let text = match pad_panel::go(&mut game.system, spot) {
++                    Ok(()) => {
++                        self.pad_panel.open = false;
++                        format!("Going to {}", spot.name)
++                    }
++                    Err(error) => error,
++                };
++                log::info!("test spot {}: {text}", spot.name);
++                self.menus.toast = Some((text, Instant::now()));
++            }
++            Tab::SaveStates => match (row, step) {
++                (0, 0) => {
++                    self.save_state();
++                }
++                (0, step) => self.menus.slot = ((self.menus.slot as i32 - 1 + step).rem_euclid(9) + 1) as u8,
++                (slot, 0) => {
++                    self.menus.slot = slot as u8;
++                    self.load_state();
++                    self.pad_panel.open = false;
++                }
++                _ => {}
++            },
++        }
++    }
++
++    /// what the controller's menu shows now
++    fn panel_shown(&self) -> Option<pad_panel::Shown> {
++        let game = self.game.as_ref().filter(|_| self.pad_panel.open)?;
++        Some(pad_panel::Shown { rows: self.panel_rows(self.pad_panel.tab), place: pad_panel::place(&game.system) })
++    }
++
+     /// the file of the running game's cheats
+     fn cheats_path(&self) -> Option<PathBuf> {
+         let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
+@@ -1683,6 +2476,7 @@ impl App {
+             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+             .map(ago);
+         let program_id = self.program_id();
++        let panel = self.panel_shown();
+         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
+         let show_fps = self.settings.show_fps;
+         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
+@@ -1701,6 +2495,7 @@ impl App {
+             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
+         });
+         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
++        let pad_panel = &self.pad_panel;
+         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
+         let mut actions = Vec::new();
+         let overlay = gui.frame(window, |ui| {
+@@ -1725,6 +2520,9 @@ impl App {
+             if let Some(request) = &keyboard {
+                 actions.extend(menus.keyboard(ui.ctx(), request));
+             }
++            if let Some(shown) = &panel {
++                pad_panel.draw(ui.ctx(), shown);
++            }
+             actions.extend(menus.compiler_offer(ui.ctx()));
+             menus.message(ui.ctx());
+         });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
 index d3478f8..84afb77 100644
 --- a/crates/zakuro/src/menus.rs
@@ -1468,32 +2362,523 @@ index d3478f8..84afb77 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
+new file mode 100644
+index 0000000..d9676e7
+--- /dev/null
++++ b/crates/zakuro/src/pad_panel.rs
+@@ -0,0 +1,445 @@
++//! the controller's own menu over the game, X held half a second opens it during gameplay:
++//! a Cheats tab, codes tested on this game, and a Debug tab of test spots to save and go back to,
++//! LB and RB go from one tab to the other, the d-pad moves, A picks, B or X closes
++
++use std::time::{Duration, Instant};
++
++use gilrs::Button;
++use zakuro_core::System;
++
++/// how long X is held to open it, a tap still goes to the game
++pub const HOLD: Duration = Duration::from_millis(500);
++/// Mario & Luigi: Dream Team Bros., Europe
++pub const DREAM_TEAM_EU: u64 = 0x0004_0000_000D_9000;
++/// Dream Team's modules where it's played, not set up: the two worlds, battles, minigames
++const GAMEPLAY: &[&str] = &["FReal", "FDream", "BNormal", "HugeBattle", "MiniGame", "Puzzle", "Colosseum"];
++/// and its battles, where the battle cheats work, out of them they'd write over the field's memory
++const BATTLES: &[&str] = &["BNormal", "HugeBattle"];
++
++/// a cheat this menu brings for a game
++pub struct Known {
++    pub name: &'static str,
++    pub note: &'static str,
++    pub battle_only: bool,
++    pub code: &'static str,
++}
++
++/// Dream Team EU w/ its 1.1 update, the codes from the CTRPF-AR-CHEAT-CODES list (by its contributors),
++/// each checked here writing where it should
++const DREAM_TEAM_CHEATS: &[Known] = &[
++    Known { name: "999,999 Coins", note: "Coins set to 999,999.", battle_only: false, code: "006E85EC 000F423F" },
++    Known {
++        name: "All Items x99",
++        note: "Mushrooms, nuts, syrups and the rest at 99.",
++        battle_only: false,
++        code: "006E85F0 63636363\n006E85F4 63636363\n006E85F8 63636363\n006E85FC 63636363\n006E8600 00636363",
++    },
++    Known {
++        name: "All Beans x99",
++        note: "Every kind of bean at 99.",
++        battle_only: false,
++        code: "006E8603 63636363\n106E8607 00006363\n006E860D 63636363\n106E8611 00006363",
++    },
++    Known {
++        name: "All Gear x99",
++        note: "Rings and other protective gear at 99.",
++        battle_only: false,
++        code: "006E869E 63636363\n006E86A2 63636363\n006E86A6 63636363\n006E86AA 63636363\n006E86AE 63636363\n006E86B2 63636363\n006E86B6 00006363",
++    },
++    Known {
++        name: "Mario Max Stats",
++        note: "Mario's HP, BP and stats at 999.",
++        battle_only: false,
++        code: "006E841E 03E703E7\n006E8422 03E703E7\n006E8426 03E703E7\n006E842A 03E703E7",
++    },
++    Known {
++        name: "Luigi Max Stats",
++        note: "Luigi's HP, BP and stats at 999.",
++        battle_only: false,
++        code: "006E8506 03E703E7\n006E850A 03E703E7\n006E850E 03E703E7\n006E8512 03E703E7",
++    },
++    Known {
++        name: "Infinite Mushrooms in Battle",
++        note: "Battle items never run out. Works in battles only.",
++        battle_only: true,
++        code: "D3000000 148EB2A0\n50000000 00000000\n20000003 00000001\nD2000000 00000000",
++    },
++    Known {
++        name: "Win Battles Instantly",
++        note: "Enemies fall at once. Battles only, not the final boss.",
++        battle_only: true,
++        code: "D3000000 1485D110\nC0000000 00000064\n20000000 00000000\nDC000000 00000294\nD1000000 00000000\nD2000000 00000000",
++    },
++];
++
++/// the cheats this menu brings for a game, the codes fit one version, so only w/ the update they're for
++pub fn known(program_id: u64, updated: bool) -> &'static [Known] {
++    if program_id == DREAM_TEAM_EU && updated { DREAM_TEAM_CHEATS } else { &[] }
++}
++
++/// puts the menu's cheats the game's cheat file doesn't have yet in its list, off, they're saved w/ it once one's turned on
++pub fn add_known(system: &mut System) {
++    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
++    for known in known(program_id, system.config.update.is_some()) {
++        if !system.cheats.iter().any(|cheat| cheat.name == known.name) {
++            let lines = known.code.lines().map(str::to_owned).collect();
++            system.cheats.push(zakuro_core::cheats::Cheat::new(known.name, lines, vec![known.note.to_owned()]));
++        }
++    }
++    // out of battle from the first frame
++    let context = Context::of(system);
++    gate(system, context);
++}
++
++/// what the game's doing, by its modules, for the menu and the battle cheats
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Context {
++    pub gameplay: bool,
++    pub battle: bool,
++}
++
++impl Context {
++    pub fn of(system: &System) -> Context {
++        let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return Context::default() };
++        if program_id != DREAM_TEAM_EU {
++            // a game it doesn't know is gameplay all the time
++            return Context { gameplay: true, battle: false };
++        }
++        let has = |names: &[&str]| system.cro.modules.iter().any(|module| names.contains(&module.name.as_str()));
++        Context { gameplay: has(GAMEPLAY), battle: has(BATTLES) }
++    }
++}
++
++/// holds the battle cheats back out of battle, called every frame
++pub fn gate(system: &mut System, context: Context) {
++    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
++    let known = known(program_id, system.config.update.is_some());
++    for cheat in &mut system.cheats {
++        if known.iter().any(|known| known.battle_only && known.name == cheat.name) {
++            cheat.paused = !context.battle;
++        }
++    }
++}
++
++/// a word of the game's memory
++fn word(system: &mut System, addr: u32) -> u32 {
++    let mut bytes = [0u8; 4];
++    system.memory.read_bytes(addr, &mut bytes);
++    u32::from_le_bytes(bytes)
++}
++
++/// Dream Team's field system, FieldSystem::_Sys, the real or dream world's while one's loaded
++const FIELD_SYSTEM: u32 = 0x006D_1648;
++/// FieldSystem's virtual function that starts giant battle n, the one the field's events call
++const START_GIANT_BATTLE_SLOT: u32 = 17;
++
++/// starts one of Dream Team's giant battles from the field, the way the story's events do
++pub fn start_giant_battle(system: &mut System, number: u32) -> Result<(), String> {
++    if !Context::of(system).gameplay || Context::of(system).battle {
++        return Err("Giant battles start from the field".to_owned());
++    }
++    let field = word(system, FIELD_SYSTEM);
++    if field == 0 {
++        return Err("The field isn't loaded".to_owned());
++    }
++    let table = word(system, field);
++    let function = word(system, table + START_GIANT_BATTLE_SLOT * 4);
++    system.call_guest(function, &[field, number], 200_000).map(|_| ())
++}
++
++/// a place in the game to jump to for testing, started the way the game's own scripts start it
++pub struct TestSpot {
++    pub name: &'static str,
++    pub note: &'static str,
++    pub kind: SpotKind,
++}
++
++pub enum SpotKind {
++    /// FieldSystem's giant battle of this number
++    GiantBattle(u32),
++    /// a field map and the entrance to come in by
++    Warp(u16, u16),
++}
++
++const GIANT: &str = "Starts it from the field, the way the story does.";
++const REAL: &str = "Warps the field there. Works best while walking around, not in a cutscene.";
++const DREAM: &str = "Warps into this dream world. Works best while walking around, not in a cutscene.";
++
++/// each checked to load w/o a crash from the field, map 0x62 and the cutscene maps (area 0xFE) crash, so they're left out
++const DREAM_TEAM_SPOTS: &[TestSpot] = &[
++    TestSpot { name: "Giant battle: Torkscrew", note: GIANT, kind: SpotKind::GiantBattle(0) },
++    TestSpot { name: "Giant battle: Earthwake", note: GIANT, kind: SpotKind::GiantBattle(1) },
++    TestSpot { name: "Giant battle: beach", note: GIANT, kind: SpotKind::GiantBattle(2) },
++    TestSpot { name: "Giant battle: Zeekeeper", note: GIANT, kind: SpotKind::GiantBattle(3) },
++    TestSpot { name: "Giant battle: final (Bowser)", note: GIANT, kind: SpotKind::GiantBattle(4) },
++    TestSpot { name: "Castle gardens", note: REAL, kind: SpotKind::Warp(0x5B, 0) },
++    TestSpot { name: "Castle dungeon", note: REAL, kind: SpotKind::Warp(0x94, 0) },
++    TestSpot { name: "Forest", note: REAL, kind: SpotKind::Warp(0x0B, 0) },
++    TestSpot { name: "House inside", note: REAL, kind: SpotKind::Warp(0x40, 0) },
++    TestSpot { name: "Crystal cave", note: REAL, kind: SpotKind::Warp(0x77, 0) },
++    TestSpot { name: "Sea cave", note: REAL, kind: SpotKind::Warp(0x49, 0) },
++    TestSpot { name: "Meadow cliffs", note: REAL, kind: SpotKind::Warp(0x18E, 0) },
++    TestSpot { name: "Lava castle", note: REAL, kind: SpotKind::Warp(0x155, 0) },
++    TestSpot { name: "Dream: castle", note: DREAM, kind: SpotKind::Warp(0xDB, 0) },
++    TestSpot { name: "Dream: sky", note: DREAM, kind: SpotKind::Warp(0x2F, 0) },
++    TestSpot { name: "Dream: desert", note: DREAM, kind: SpotKind::Warp(0xE9, 0) },
++    TestSpot { name: "Dream: tile road", note: DREAM, kind: SpotKind::Warp(0x127, 0) },
++    TestSpot { name: "Dream: snow", note: DREAM, kind: SpotKind::Warp(0x200, 0) },
++    TestSpot { name: "Dream: beach", note: DREAM, kind: SpotKind::Warp(0x174, 0) },
++    TestSpot { name: "Dream: lava", note: DREAM, kind: SpotKind::Warp(0x26B, 0) },
++    TestSpot { name: "Dream: starry void", note: DREAM, kind: SpotKind::Warp(0xF8, 0) },
++];
++
++/// the test spots of a game, the jumps fit one version, so only w/ the update
++pub fn test_spots(program_id: u64) -> &'static [TestSpot] {
++    if program_id == DREAM_TEAM_EU { DREAM_TEAM_SPOTS } else { &[] }
++}
++
++/// jumps to a test spot
++pub fn go(system: &mut System, spot: &TestSpot) -> Result<(), String> {
++    if system.config.update.is_none() {
++        return Err("Test spots need the game's 1.1 update".to_owned());
++    }
++    match spot.kind {
++        SpotKind::GiantBattle(number) => start_giant_battle(system, number),
++        SpotKind::Warp(map, entrance) => warp(system, map, entrance),
++    }
++}
++
++/// where FieldMainBase, at FieldSystem + 0xBC, keeps the map it's asked to go to: a request kind (odd ones go to a map,
++/// 9 is the story's, 1 what's used here),
++/// the map, the entrance, and at + 0xC a -2 the game's own map changes write
++const MAP_REQUEST: u32 = 0x13D40;
++
++/// sends the field to a map, the way a door or a story event does, the field loads it itself
++pub fn warp(system: &mut System, map: u16, entrance: u16) -> Result<(), String> {
++    let context = Context::of(system);
++    if !context.gameplay || context.battle {
++        return Err("Warps work from the field".to_owned());
++    }
++    let field = word(system, FIELD_SYSTEM);
++    if field == 0 {
++        return Err("The field isn't loaded".to_owned());
++    }
++    let main = word(system, field + 0xBC);
++    if main == 0 {
++        return Err("The field isn't loaded".to_owned());
++    }
++    system.memory.write_bytes(main + MAP_REQUEST, &1u16.to_le_bytes());
++    let mut target = map.to_le_bytes().to_vec();
++    target.extend_from_slice(&entrance.to_le_bytes());
++    system.memory.write_bytes(main + MAP_REQUEST + 4, &target);
++    system.memory.write_bytes(main + MAP_REQUEST + 0xC, &(-2i32).to_le_bytes());
++    Ok(())
++}
++
++/// calls FieldSystem's virtual function of this slot w/ these args, a dev tool for finding what each does
++pub fn call_field(system: &mut System, slot: u32, args: &[u32]) -> Result<u32, String> {
++    let field = word(system, FIELD_SYSTEM);
++    if field == 0 {
++        return Err("The field isn't loaded".to_owned());
++    }
++    let table = word(system, field);
++    let function = word(system, table + slot * 4);
++    let mut all = vec![field];
++    all.extend_from_slice(args);
++    system.call_guest(function, &all, 200_000)
++}
++
++/// a name for where the game is/// a name for where the game is, for the debug tab and a spot's label
++pub fn place(system: &System) -> String {
++    let names: Vec<&str> = system.cro.modules.iter().map(|module| module.name.as_str()).filter(|name| !name.starts_with('|')).collect();
++    let friendly = |name: &str| match name {
++        "FReal" => "Real world",
++        "FDream" => "Dream world",
++        "BNormal" => "Battle",
++        "HugeBattle" => "Giant battle",
++        "MiniGame" => "Minigame",
++        "Puzzle" => "Puzzle",
++        "Colosseum" => "Colosseum",
++        "Menu" => "Menu",
++        "Shop" => "Shop",
++        "Save" => "Saving",
++        "Load" => "Loading",
++        "Title" => "Title screen",
++        "StaffRoll" => "Credits",
++        _ => "",
++    };
++    let known: Vec<String> = names.iter().map(|name| match friendly(name) {
++        "" => (*name).to_owned(),
++        friendly => friendly.to_owned(),
++    }).collect();
++    if known.is_empty() { "Starting up".to_owned() } else { known.join(" + ") }
++}
++
++/// the menu's tabs, LB and RB go round them
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum Tab {
++    #[default]
++    Cheats,
++    Display,
++    TestSpots,
++    SaveStates,
++}
++
++impl Tab {
++    pub const ALL: [Tab; 4] = [Tab::Cheats, Tab::Display, Tab::TestSpots, Tab::SaveStates];
++
++    pub fn name(self) -> &'static str {
++        match self {
++            Tab::Cheats => "Cheats",
++            Tab::Display => "Display",
++            Tab::TestSpots => "Test spots",
++            Tab::SaveStates => "Save states",
++        }
++    }
++}
++
++/// one line of a tab: what it is, its value when it has one (d-pad left and right change it), and a note shown when it's picked
++#[derive(Debug, Clone, Default)]
++pub struct Row {
++    pub label: String,
++    pub value: Option<String>,
++    pub note: String,
++}
++
++impl Row {
++    pub fn new(label: impl Into<String>, value: Option<String>, note: impl Into<String>) -> Row {
++        Row { label: label.into(), value, note: note.into() }
++    }
++}
++
++/// what a press asks of the app: A on a row, or d-pad left or right on it
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Press {
++    Pick(Tab, usize),
++    Change(Tab, usize, i32),
++    Close,
++}
++
++#[derive(Debug, Default)]
++pub struct PadPanel {
++    pub open: bool,
++    pub tab: Tab,
++    pub row: usize,
++    /// since when X is held, till it opens or is let go
++    pub x_down: Option<Instant>,
++}
++
++/// what the menu shows, taken from the app each frame: each tab's rows, and where the game is
++pub struct Shown {
++    pub rows: Vec<Row>,
++    pub place: String,
++}
++
++impl PadPanel {
++    pub fn show(&mut self) {
++        self.open = true;
++        self.row = 0;
++    }
++
++    /// a button pressed while it's open, rows is how many rows the open tab has
++    pub fn button(&mut self, button: Button, rows: usize) -> Option<Press> {
++        let tabs = Tab::ALL.len();
++        let at = Tab::ALL.iter().position(|&tab| tab == self.tab).unwrap_or(0);
++        match button {
++            Button::RightTrigger => {
++                self.tab = Tab::ALL[(at + 1) % tabs];
++                self.row = 0;
++            }
++            Button::LeftTrigger => {
++                self.tab = Tab::ALL[(at + tabs - 1) % tabs];
++                self.row = 0;
++            }
++            Button::DPadUp if rows > 0 => self.row = (self.row + rows - 1) % rows,
++            Button::DPadDown if rows > 0 => self.row = (self.row + 1) % rows,
++            Button::DPadLeft if self.row < rows => return Some(Press::Change(self.tab, self.row, -1)),
++            Button::DPadRight if self.row < rows => return Some(Press::Change(self.tab, self.row, 1)),
++            Button::South if self.row < rows => return Some(Press::Pick(self.tab, self.row)),
++            Button::East | Button::West | Button::Start => {
++                self.open = false;
++                return Some(Press::Close);
++            }
++            _ => {}
++        }
++        None
++    }
++
++    /// draws it over the game, in the middle
++    pub fn draw(&self, ctx: &egui::Context, shown: &Shown) {
++        use egui::{Color32, RichText};
++        if !self.open {
++            return;
++        }
++        let accent = Color32::from_rgb(255, 200, 60);
++        egui::Area::new(egui::Id::new("pad panel")).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).interactable(false).show(ctx, |ui| {
++            egui::Frame::popup(ui.style()).inner_margin(14.0).show(ui, |ui| {
++                ui.set_min_width(460.0);
++                ui.horizontal(|ui| {
++                    ui.label(RichText::new("LB ◀").weak());
++                    for tab in Tab::ALL {
++                        let text = RichText::new(tab.name()).size(18.0);
++                        ui.label(if tab == self.tab { text.strong().color(accent).underline() } else { text.weak() });
++                    }
++                    ui.label(RichText::new("▶ RB").weak());
++                });
++                ui.separator();
++                if shown.rows.is_empty() {
++                    ui.label("Nothing here for this game.");
++                }
++                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
++                    for (index, row) in shown.rows.iter().enumerate() {
++                        let selected = index == self.row;
++                        let marker = if selected { "▶ " } else { "   " };
++                        let text = match &row.value {
++                            Some(value) if selected => format!("{marker}{}:  ◀ {value} ▶", row.label),
++                            Some(value) => format!("{marker}{}:  {value}", row.label),
++                            None => format!("{marker}{}", row.label),
++                        };
++                        let line = RichText::new(text).size(16.0);
++                        let response = ui.label(if selected { line.strong().color(accent) } else { line });
++                        if selected {
++                            if !row.note.is_empty() {
++                                ui.label(RichText::new(format!("      {}", row.note)).weak().small());
++                            }
++                            response.scroll_to_me(None);
++                        }
++                    }
++                });
++                ui.separator();
++                ui.label(RichText::new(format!("Now: {}", shown.place)).weak());
++                ui.label(RichText::new("D-pad move/change · A select · LB/RB tabs · B close").weak().small());
++            });
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tabs_and_rows() {
++        let mut panel = PadPanel::default();
++        panel.show();
++        assert_eq!(panel.button(Button::DPadUp, 3), None);
++        assert_eq!(panel.row, 2, "up from the top goes round to the bottom");
++        assert_eq!(panel.button(Button::South, 3), Some(Press::Pick(Tab::Cheats, 2)));
++        panel.button(Button::LeftTrigger, 3);
++        assert_eq!((panel.tab, panel.row), (Tab::SaveStates, 0), "LB from the first tab goes round to the last");
++        panel.button(Button::RightTrigger, 3);
++        panel.button(Button::RightTrigger, 3);
++        assert_eq!(panel.tab, Tab::Display);
++        assert_eq!(panel.button(Button::DPadRight, 3), Some(Press::Change(Tab::Display, 0, 1)));
++        assert_eq!(panel.button(Button::South, 0), None, "a tab w/o rows has nothing to pick");
++        assert_eq!(panel.button(Button::East, 3), Some(Press::Close));
++        assert!(!panel.open);
++    }
++
++    #[test]
++    fn codes_parse() {
++        for known in DREAM_TEAM_CHEATS {
++            assert!(known.code.lines().all(zakuro_core::cheats::is_code), "{}", known.name);
++        }
++    }
++}
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..83368b6 100644
+index 6d8b6b7..6fcfcb9 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
-@@ -150,6 +150,26 @@ impl Job {
+@@ -150,6 +150,66 @@ impl Job {
      }
  }
  
 +/// recompiles the game at rom right here, w/ the update found beside it, for the command line
-+pub fn now(rom: &Path, given: Option<&Path>) -> Result<(), String> {
++pub fn now(rom: &Path, given: Option<&Path>, download_compiler: bool) -> Result<(), String> {
 +    let program_id = zakuro_fs::Title::load(rom).map_err(|error| error.to_string())?.program_id();
 +    let beside = || crate::library::addons_beside(rom).and_then(|(update, _, _)| update).map(|update| update.path);
 +    let update = given.map(Path::to_owned).or_else(beside);
 +    println!("recompiling {program_id:016X}, update: {update:?}");
-+    let compiler = recomp3ds::compile::check(None).map_err(|error| error.to_string())?;
++    // what it's built from, kept beside the library: the same again needs no new build (RecompLauncher runs this after every release)
++    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
++    let from = format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.as_deref().map_or(0, size));
++    let installed = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("3dsrecomp").join(format!("{program_id:016X}.dll")));
++    let stamp = installed.as_ref().map(|dll| dll.with_extension("built-with"));
++    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
++        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
++            println!("progress 1 Already built");
++            return Ok(());
++        }
++        // a build cut short never looks finished
++        let _ = std::fs::remove_file(stamp);
++    }
++    println!("progress 0 Getting ready to build");
++    let compiler = match recomp3ds::compile::check(None) {
++        Ok(compiler) => compiler,
++        Err(error) => {
++            // Zig in Zakuro's tools folder, the one its window offers, downloaded only when asked (--download-compiler)
++            let tools = crate::zig::tools_dir(None).ok_or_else(|| error.to_string())?;
++            match crate::zig::installed(&tools) {
++                Some(compiler) => compiler,
++                None if download_compiler => {
++                    let arrived = |fraction: f32| println!("progress {:.3} Downloading the Zig compiler", fraction * 0.05);
++                    crate::zig::download(&tools, &arrived, &AtomicBool::new(false))?
++                }
++                None => return Err(format!("{error}, or add --download-compiler to download Zig")),
++            }
++        }
++    };
++    println!("progress 0.05 Turning the game's code into C");
 +    let events = |event: Event| {
 +        if let Event::Compiled { done, total } = event {
 +            if done % 50 == 0 || done == total {
 +                println!("compiled {done}/{total}");
++                let fraction = Stage::Compiling { done, total }.fraction();
++                println!("progress {fraction:.3} Compiling the game's code ({done} of {total})");
 +            }
 +        } else {
++            if matches!(event, Event::Built { .. }) {
++                println!("progress 0.95 Linking");
++            }
 +            println!("{event:?}");
 +        }
 +    };
 +    let stop = AtomicBool::new(false);
-+    recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events).map(|path| println!("installed {}", path.display()))
++    let path = recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events)?;
++    println!("installed {}", path.display());
++    if let Some(stamp) = path.parent().map(|dir| dir.join(format!("{program_id:016X}.built-with"))) {
++        let _ = std::fs::write(stamp, &from);
++    }
++    println!("progress 1 Done");
++    Ok(())
 +}
 +
  /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
@@ -1561,10 +2946,10 @@ index 5f8d429..52708ec 100644
  
 diff --git a/crates/zakuro/src/smart_layout.rs b/crates/zakuro/src/smart_layout.rs
 new file mode 100644
-index 0000000..36efd3b
+index 0000000..2a384d3
 --- /dev/null
 +++ b/crates/zakuro/src/smart_layout.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,211 @@
 +//! the smart layout, the screens arranged by what the game shows: its subtitles over the top screen when the bottom one
 +//! is black but for them, the bottom screen small in a corner while walking around, the top one alone in battles
 +//! (their bottom screen's a backdrop), both screens for menus, and both turned
@@ -1583,6 +2968,8 @@ index 0000000..36efd3b
 +    pub piece: Option<BottomPiece>,
 +    /// the top screen as wide as the settings say, the game's 3D drawn wider, or the console's shape
 +    pub wide: bool,
++    /// the space around the screens filled w/ them blurred, for the sideways battles' tall shape on a wide screen
++    pub backdrop: bool,
 +    /// what it's for, for the log
 +    pub name: &'static str,
 +}
@@ -1601,9 +2988,10 @@ index 0000000..36efd3b
 +/// the view for the modules loaded and the bottom screen's pixels (320 by 240 RGBA), top_width the top screen's
 +/// width when wide, both the player's asking for both screens, hidden for the bottom screen off (its subtitles still show)
 +pub fn decide(modules: &[&str], bottom: &[u8], top_width: f32, both: bool, hidden: bool) -> View {
-+    let view = |layout, piece, name| View { layout, orientation: Orientation::North, piece, wide: true, name };
++    let view = |layout, piece, name| View { layout, orientation: Orientation::North, piece, wide: true, backdrop: false, name };
 +    if modules.iter().any(|module| SIDEWAYS.contains(module)) {
-+        return View { layout: ScreenLayout::Stacked, orientation: Orientation::West, piece: None, wide: false, name: "both screens on their side" };
++        // held like a book, the bottom screen in the right hand: the top screen on the left, both turned a quarter left
++        return View { layout: ScreenLayout::Stacked, orientation: Orientation::West, piece: None, wide: false, backdrop: true, name: "both screens on their side" };
 +    }
 +    let (dark, dim, text) = look(bottom);
 +    if dark && !both {
@@ -1631,6 +3019,12 @@ index 0000000..36efd3b
 +    let margin = 6.0;
 +    let to = [margin / top_width, margin / 240.0, width, CORNER];
 +    view(ScreenLayout::TopWithPiece, Some(BottomPiece { from: [0.0, 0.0, 1.0, 1.0], to }), "bottom screen in the corner")
++}
++
++/// is someone talking: the bottom screen dimmed the way the game does it while people talk, or black w/ words on it (the story's subtitles)
++pub fn talking(bottom: &[u8]) -> bool {
++    let (dark, dim, text) = look(bottom);
++    dim || (dark && text.is_some())
 +}
 +
 +/// is the bottom screen black but for some words, is it dimmed (nothing on it over about half bright),

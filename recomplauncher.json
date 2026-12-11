@@ -1,0 +1,46 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Mario & Luigi: Dream Team PC",
+  "repo": "meandmydawgcoco-collab/dream-team-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own decrypted dump of the European 3DS game (.cia or .3ds), title 00040000000D9000.",
+      "formats": [{ "type": "file", "extensions": ["cia", "3ds", "cci", "cxi"] }]
+    },
+    {
+      "id": "update",
+      "label": "Its 1.1 update, decrypted (.cia), title 0004000E000D9000. Needed for the cheats.",
+      "role": "update",
+      "optional": true,
+      "formats": [{ "type": "file", "extensions": ["cia"] }]
+    }
+  ],
+  "prepare": {
+    "program": ["zakuro.exe"],
+    "args": ["--recompile", "{input:game}", "{input:update}"],
+    "label": "Recompiling the game's code for your PC (about 20 minutes, once)",
+    "done": ["{config}/3dsrecomp/00040000000D9000.dll"],
+    "options": [
+      {
+        "id": "zig",
+        "label": "Download the Zig compiler if this PC has none",
+        "note": "About 50 MB, only when no C compiler (gcc or clang) is found. Zig is free and open source.",
+        "os": ["windows"],
+        "args": ["--download-compiler"]
+      }
+    ]
+  },
+  "start": {
+    "program": ["zakuro.exe"],
+    "args": ["--fullscreen", "--update={input:update}", "{input:game}"]
+  },
+  "saves": ["{config}/zakuro/user/savedata/00040000000D9000"],
+  "folders": {
+    "logs": [{ "path": "{config}/zakuro" }]
+  },
+  "actions": [
+    { "id": "logs", "label": "Zakuro's folder", "help": "Settings, cheats, save states and logs.", "open": "logs" }
+  ]
+}

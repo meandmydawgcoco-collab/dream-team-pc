@@ -1,5 +1,7 @@
 # dream-team-pc
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 **Mario & Luigi: Dream Team** (Nintendo 3DS) running natively on **Windows 11**, using static
 recompilation. Built and tested on a ROG Xbox Ally X with the European version.
 
@@ -46,6 +48,13 @@ recompilation. Built and tested on a ROG Xbox Ally X with the European version.
 
 The zip has the launcher and the patched `zakuro.exe`, and nothing from the game.
 
+### Or with RecompLauncher
+
+The release zip carries a `recomplauncher.json`, so [RecompLauncher](https://recomplauncher.com)
+can install and update it. Its Easy Setup asks for your decrypted game and, optionally, its update,
+then recompiles it once (it can fetch the free Zig compiler if your PC has no C compiler). If you
+already recompiled with the same files, that step is skipped. Play starts the game full screen.
+
 ## Controls
 
 Your controller works like the 3DS's buttons. On top of that:
@@ -54,7 +63,8 @@ Your controller works like the 3DS's buttons. On top of that:
 |---|---|
 | Right stick click | Both screens side by side, click again to go back |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
-| Touch screen or mouse | Touches the bottom screen wherever it shows |
+| X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
+| Tapping the PC's touch screen, or the mouse | Touches the bottom screen wherever it shows, drags too |
 | Esc / Home button | Zakuro's menu (settings, save states, controls) |
 | F11 | Full screen on and off |
 
@@ -88,6 +98,29 @@ zakuro\target\release\zakuro.exe --update "C:\games\dream-team-update.cia" "C:\g
 
 `scripts\make-release.ps1` builds the release zip.
 
+## The X menu (cheats, display, test spots, save states)
+
+Hold **X** for half a second while playing (on the field or in a battle). A tap of X still goes to
+the game. In the menu: **LB / RB** switch tabs, the **d-pad** moves (left and right change a
+setting), **A** picks, **B** closes. The game ignores the controller while it's open.
+
+- **Cheats**: game speed (1x, 2x or 4x, no sound while faster), fast text (presses A for you and
+  runs at 4x while people talk or subtitles show, picking the first answer to questions), 999,999 coins, all items, beans and gear at 99, max stats for Mario and Luigi,
+  infinite mushrooms in battle, and instant battle wins (not the final boss). The battle ones wait
+  until a battle starts, so they never write into the field's memory. They're for the EU game with
+  its 1.1 update; on other versions the tab only lists cheats from your own Citra cheat file.
+- **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
+  21:9), widescreen 3D, bottom screen on/off, both screens, FPS counter. Saved for this game.
+- **Test spots**: jump straight to any of the five giant battles, or warp to 16 areas (8 in the
+  real world, 8 dream worlds) to check how the screens look there. They use the game's own
+  functions, the ones its story scripts and doors call. Every jump first saves the moment before
+  it, and the top row takes you back. Jump while walking around, not during a cutscene. Warps keep
+  Mario's position from where you were, so he may start off-screen.
+- **Save states**: save to slot 1-9 (d-pad left and right pick the slot) and load any slot. Each
+  slot shows where it was saved and how long ago.
+
+Cheats and test spots can break a save. Use them on a spare save file.
+
 ## What the Zakuro patch adds
 
 [`zakuro-patch/dream-team.patch`](zakuro-patch/dream-team.patch) applies to Zakuro v0.2.33:
@@ -96,17 +129,34 @@ zakuro\target\release\zakuro.exe --update "C:\games\dream-team-update.cia" "C:\g
 - The smart layout (`crates/zakuro/src/smart_layout.rs`, per game setting `smart_layout`): it
   picks the layout from the game's loaded modules (field, battle, menu, giant battle) and from
   what's on the bottom screen (black with words, dimmed, lit).
-- A layout that draws a piece of the bottom screen over the top one (Vulkan).
+- A layout that draws a piece of the bottom screen over the top one (Vulkan), and for giant
+  battles both screens sideways with a blurred backdrop filling the sides.
+- The controller menu (`crates/zakuro/src/pad_panel.rs`): cheats (battle ones held back outside
+  battles), display settings, test spots and save states. Giant battles start through the game's
+  own `FieldSystem` function (vtable slot 17), called between frames by `System::call_guest`, which
+  runs one game function in the interpreter. Warps write the field's own map request
+  (`FieldMainBase + 0x13D40`).
 - Widescreen 3D for games that draw the top screen into a 256x416 buffer, like this one.
 - Test tools for headless runs: `ZAKURO_DUMP` (pictures of both screens), `ZAKURO_SCRIPT`
-  (pressed buttons from a file), `ZAKURO_SMART` (the layout it would pick).
+  (pressed buttons from a file), `ZAKURO_SMART` (the layout it would pick), `ZAKURO_PEEK` /
+  `ZAKURO_POKE` / `ZAKURO_MEMDUMP` (memory), `ZAKURO_EXPORTS` (the modules' symbols),
+  `ZAKURO_SAVE_STATE` / `ZAKURO_LOAD_STATE`, `ZAKURO_SPOT` (jump to a test spot) and
+  `--romfs-dump` (your own game's files, to look into, never to share).
 - The fixes from [face-raiders-pc](https://github.com/meandmydawgcoco-collab/face-raiders-pc)
   (motion controls, right stick aiming, file system services).
+
+- For RecompLauncher's setup step: `--recompile <game> [update] [--download-compiler]` prints
+  `progress` lines, skips the build when the library was already made from the same files, and
+  can fetch Zig when no C compiler is found. `--update=<file>` takes the update in one argument.
+- Touch screens: a finger on the window touches the bottom screen, like the left mouse button.
+- Game speed (2x, 4x) and fast text in the X menu.
 
 ## Credits
 
 - [fearkov](https://github.com/fearkov) for Zakuro and 3dsrecomp (MIT, see
   `zakuro-patch/LICENSE-zakuro.txt`).
+- The cheat codes come from the community list
+  [CTRPF-AR-CHEAT-CODES](https://github.com/iSharingan/CTRPF-AR-CHEAT-CODES) and its contributors.
 - Mario & Luigi: Dream Team is © Nintendo / AlphaDream. This project is not affiliated with or
   endorsed by Nintendo. It contains none of their files.
 

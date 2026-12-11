@@ -1,6 +1,6 @@
 # Builds the release zip: the patched zakuro.exe, PlayDreamTeam.exe and the licenses. NO game files.
 #   powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1 0.1.0
-param([string]$Version = '0.1.0')
+param([string]$Version = '0.2.0')
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
 # the builder's own folders stay out of the exes (panic messages and debug info name source files)
@@ -18,6 +18,8 @@ Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item (Join-Path $repo 'zakuro\target\release\zakuro.exe') $out
 Copy-Item (Join-Path $repo 'launcher\target\release\PlayDreamTeam.exe') (Join-Path $out 'Play Dream Team.exe')
+# RecompLauncher reads it from the top of the zip, next to zakuro.exe
+Copy-Item (Join-Path $repo 'recomplauncher.json') $out
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $out 'LICENSE.txt')
 Copy-Item (Join-Path $repo 'zakuro-patch\LICENSE-zakuro.txt') $out
 Copy-Item (Join-Path $repo 'scripts\install-texture-pack.ps1') $out

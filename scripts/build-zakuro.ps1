@@ -31,10 +31,17 @@ try {
     if ($LASTEXITCODE -eq 0) {
         Write-Host 'The Dream Team patch is already applied.'
     } else {
-        git apply --check $patch
+        cmd /c "git apply --check `"$patch`" 2>nul"
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "The patch doesn't apply. Delete the zakuro folder and run this again." -ForegroundColor Red
-            exit 1
+            # an older version of the patch: back to plain Zakuro $tag first (the build cache in target stays)
+            Write-Host 'Replacing an older Dream Team patch...'
+            git checkout -- .
+            git clean -fdq
+            git apply --check $patch
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "The patch doesn't apply. Delete the zakuro folder and run this again." -ForegroundColor Red
+                exit 1
+            }
         }
         git apply $patch
         Write-Host 'Applied the Dream Team patch.'
