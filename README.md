@@ -48,6 +48,23 @@ recompilation. Built and tested on a ROG Xbox Ally X with the European version.
 
 The zip has the launcher and the patched `zakuro.exe`, and nothing from the game.
 
+### Linux
+
+There's a Linux build too: `dream-team-pc-linux-x64.tar.gz` on the Releases page. It needs no
+MSYS2: if your PC has no C compiler, the free Zig compiler is downloaded into Zakuro's own folder
+the first time. You need Vulkan drivers (Mesa is fine) and the ALSA sound library (`libasound2`
+on Debian and Ubuntu, `alsa-lib` on Arch).
+
+```sh
+tar xzf dream-team-pc-linux-x64.tar.gz
+./dream-team-pc-linux-x64/play-dream-team.sh /path/to/game.cia /path/to/update.cia
+```
+
+The first run recompiles the game (about 20 minutes), later runs go straight to playing. The
+recompiled game goes in `~/.local/share/3dsrecomp`, saves and mods in `~/.local/share/zakuro`.
+GitHub's machines build it (see `.github/workflows/linux.yml`); it hasn't been tried on a real
+Linux PC by me yet, so please report how it goes in the issues.
+
 ### Or with RecompLauncher
 
 The release zip carries a `recomplauncher.json`, so [RecompLauncher](https://recomplauncher.com)
@@ -97,6 +114,16 @@ zakuro\target\release\zakuro.exe --update "C:\games\dream-team-update.cia" "C:\g
 ```
 
 `scripts\make-release.ps1` builds the release zip.
+
+On Linux you need Rust, Git, clang, pkg-config and the ALSA and udev development files
+(`sudo apt install build-essential clang git pkg-config libasound2-dev libudev-dev` on Debian and
+Ubuntu). No gcc is needed for recompiling: `--download-compiler` fetches Zig if you have none.
+
+```sh
+sh scripts/build-zakuro.sh
+zakuro/target/release/zakuro --recompile /path/to/game.cia /path/to/update.cia --download-compiler
+zakuro/target/release/zakuro --update=/path/to/update.cia /path/to/game.cia
+```
 
 ## The X menu (cheats, display, test spots, save states)
 

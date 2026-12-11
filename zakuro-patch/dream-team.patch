@@ -97,6 +97,22 @@ index 5f4504b..6aafdb2 100644
      /// moves the machine one instr forward, doing any due scheduling first
      pub fn step(&mut self, deadline: Option<u64>) -> StepOutcome {
          if self.exited {
+diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
+index 514e86f..1af3631 100644
+--- a/crates/zakuro-core/src/recompiled.rs
++++ b/crates/zakuro-core/src/recompiled.rs
+@@ -20,6 +20,11 @@ pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
+     recomp_abi::installed(program_id)
+ }
+ 
++/// where `3dsrecomp build` puts a title's lib, there or not: %APPDATA%\3dsrecomp on Windows, ~/.local/share/3dsrecomp on Linux
++pub fn library_path(program_id: u64) -> Option<std::path::PathBuf> {
++    Some(recomp_abi::library_dir()?.join(recomp_abi::library_name(program_id)))
++}
++
+ /// is the lib at path worth rebuilding, from an older 3dsrecomp than this build has or not running at all
+ pub fn outdated(path: &Path) -> bool {
+     !recomp_abi::Library::open(path).is_ok_and(|code| code.generation() >= recomp_abi::GENERATION)
 diff --git a/crates/zakuro-core/src/services/fs.rs b/crates/zakuro-core/src/services/fs.rs
 index 0e0f752..69216f5 100644
 --- a/crates/zakuro-core/src/services/fs.rs
@@ -2814,7 +2830,7 @@ index 0000000..d9676e7
 +    }
 +}
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
-index 6d8b6b7..6fcfcb9 100644
+index 6d8b6b7..1e91e6e 100644
 --- a/crates/zakuro/src/recompile.rs
 +++ b/crates/zakuro/src/recompile.rs
 @@ -150,6 +150,66 @@ impl Job {
@@ -2830,7 +2846,7 @@ index 6d8b6b7..6fcfcb9 100644
 +    // what it's built from, kept beside the library: the same again needs no new build (RecompLauncher runs this after every release)
 +    let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
 +    let from = format!("zakuro {}|game {}|update {}", env!("CARGO_PKG_VERSION"), size(rom), update.as_deref().map_or(0, size));
-+    let installed = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("3dsrecomp").join(format!("{program_id:016X}.dll")));
++    let installed = zakuro_core::recompiled::library_path(program_id);
 +    let stamp = installed.as_ref().map(|dll| dll.with_extension("built-with"));
 +    if let (Some(dll), Some(stamp)) = (&installed, &stamp) {
 +        if dll.exists() && std::fs::read_to_string(stamp).is_ok_and(|was| was == from) {
