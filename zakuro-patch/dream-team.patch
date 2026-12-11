@@ -1,0 +1,1769 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b883996..84b67ba 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4666,6 +4666,7 @@ dependencies = [
+  "serde",
+  "sha2",
+  "toml",
++ "windows 0.62.2",
+  "winit",
+  "zakuro-common",
+  "zakuro-core",
+diff --git a/crates/zakuro-core/src/services/fs.rs b/crates/zakuro-core/src/services/fs.rs
+index 0e0f752..69216f5 100644
+--- a/crates/zakuro-core/src/services/fs.rs
++++ b/crates/zakuro-core/src/services/fs.rs
+@@ -19,6 +19,9 @@ pub const ARCHIVE_EXTDATA: u32 = 0x0000_0006;
+ pub const ARCHIVE_SHARED_EXTDATA: u32 = 0x0000_0007;
+ pub const ARCHIVE_SYSTEM_SAVEDATA: u32 = 0x0000_0008;
+ pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
++/// the DSi-side NAND partitions for photos and sounds, which system apps like Face Raiders read pictures from
++pub const ARCHIVE_TWL_PHOTO: u32 = 0x5678_90AC;
++pub const ARCHIVE_TWL_SOUND: u32 = 0x5678_90AD;
+ /// title access, reaches an NCCH by program id instead of the implicit self that ARCHIVE_SELF_NCCH gives
+ pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
+ 
+@@ -298,6 +301,8 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
+             Some(HostArchive::system_save_data(base, id))
+         }
+         ARCHIVE_SDMC => Some(HostArchive::sdmc(base)),
++        ARCHIVE_TWL_PHOTO => Some(HostArchive::at(base.join("nand/twl-photo"))),
++        ARCHIVE_TWL_SOUND => Some(HostArchive::at(base.join("nand/twl-sound"))),
+         _ => None,
+     }
+ }
+@@ -306,8 +311,8 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
+ /// each kind has its own code, and titles tell "create it" apart from "it's broken" by exactly which one comes back
+ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<HostArchive, ResultCode> {
+     let archive = host_archive_for(system, archive_id, path).ok_or(errors::FS_NOT_FOUND)?;
+-    if archive_id == ARCHIVE_SDMC {
+-        // the SD card is just there
++    if matches!(archive_id, ARCHIVE_SDMC | ARCHIVE_TWL_PHOTO | ARCHIVE_TWL_SOUND) {
++        // the SD card and the TWL partitions are just there
+         let _ = std::fs::create_dir_all(archive.resolve("").unwrap_or_default());
+         return Ok(archive);
+     }
+@@ -576,6 +581,29 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) ->
+             true
+         }
+ 
++        // CreateSystemSaveData, the old form (save id low, total size, block size, dirs, files,
++        //   dir buckets, file buckets, duplicate data), always on NAND. system apps make their
++        //   system save with it the first time they run
++        0x0810 => {
++            let save_id = buffer.get(&mut system.memory, 1);
++            let info = FormatInfo {
++                total_size: buffer.get(&mut system.memory, 2),
++                directories: buffer.get(&mut system.memory, 4),
++                files: buffer.get(&mut system.memory, 5),
++                duplicate_data: buffer.get(&mut system.memory, 8) & 0xFF != 0,
++            };
++            let path: Vec<u8> = [0u32, save_id].iter().flat_map(|w| w.to_le_bytes()).collect();
++            let result = match host_archive_for(system, ARCHIVE_SYSTEM_SAVEDATA, &path) {
++                // making one that is already there leaves its contents alone
++                Some(archive) if archive.exists() => Ok(()),
++                Some(archive) => archive.format(info),
++                None => Err(errors::FS_INVALID_PATH),
++            };
++            log::debug!("fs: create system save data 0x{save_id:08X} with {info:?} -> {result:?}");
++            reply_result(system, buffer, command, result);
++            true
++        }
++
+         // FormatSaveData(archive id, path type, path size, block size, dirs, files, dir buckets, file buckets, duplicate data, <path>)
+         0x084C => {
+             let archive_id = buffer.get(&mut system.memory, 1);
+diff --git a/crates/zakuro-core/src/services/hid.rs b/crates/zakuro-core/src/services/hid.rs
+index 3dba1ab..9af8859 100644
+--- a/crates/zakuro-core/src/services/hid.rs
++++ b/crates/zakuro-core/src/services/hid.rs
+@@ -1,6 +1,7 @@
+ //! hid:USER, buttons, circle pad, touch screen and motion sensors
+ 
+ 
++use std::sync::atomic::{AtomicU8, Ordering};
+ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
+ use crate::kernel::object::{KObject, SharedMemory};
+ use crate::kernel::sync::ResetType;
+@@ -23,8 +24,25 @@ const ONE_G: f32 = 512.0;
+ /// what the gyroscope reads for one degree a second, what
+ /// GetGyroscopeLowRawToDpsCoefficient tells titles
+ const GYROSCOPE_PER_DPS: f32 = 14.375;
++/// the unit point GetGyroscopeLowCalibrateParam gives each axis, what other emulators report and titles expect
++const GYROSCOPE_UNIT: i16 = 6700;
+ /// how often the sensors get read, once a frame
+ const SAMPLE_RATE: f32 = 60.0;
++/// how the frontend aims for titles that aim by turning the console: the C stick's speed at full lean, in degrees
++/// a second, and how fast the computer itself is turning right and up, in radians a second, from its own gyroscope
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct Aim {
++    pub stick_speed: f32,
++    pub device_turn: [f32; 2],
++}
++
++pub const DEFAULT_STICK_SPEED: f32 = 270.0;
++
++pub static AIM: std::sync::Mutex<Aim> = std::sync::Mutex::new(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++/// how far up or down the C stick can point the console, short of straight up or down
++const LOOK_PITCH_LIMIT: f32 = 1.3;
++/// a little lean on the stick that doesn't turn anything, so a worn stick doesn't drift the view
++const LOOK_DEADZONE: f32 = 0.12;
+ 
+ bitflags::bitflags! {
+     /// button bits exactly like the hardware reports them
+@@ -95,6 +113,15 @@ pub struct HidState {
+     pub reset_ticks: [(u64, u64); 4],
+     /// how the console was turned a frame ago, for how fast it turns
+     pub orientation: Option<Quaternion>,
++    /// where the C stick has turned the console, round the upright axis then up or down, in radians,
++    /// for titles that aim by turning the console, like Face Raiders
++    #[serde(default)]
++    pub look: [f32; 2],
++    /// the part of a reading each sensor owes, it gives more than one a frame
++    #[serde(default)]
++    pub gyroscope_due: f32,
++    #[serde(default)]
++    pub accelerometer_due: f32,
+     pub input: InputState,
+ }
+ 
+@@ -133,9 +160,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
+             buffer.reply(&mut system.memory, 0x0015, &[(14.375f32).to_bits()]);
+             true
+         }
+-        // GetGyroscopeLowCalibrateParam
++        // GetGyroscopeLowCalibrateParam, each axis's zero, plus one unit and minus one unit points as 16 bit values,
++        // what a console's factory calibration gives. all zeros there make titles that scale by them read no turning at all
+         0x0016 => {
+-            buffer.reply(&mut system.memory, 0x0016, &[0, 0, 0, 0, 0]);
++            let axis = [0i16, GYROSCOPE_UNIT, -GYROSCOPE_UNIT];
++            let halves: Vec<u16> = axis.iter().cycle().take(9).map(|&v| v as u16).chain([0]).collect();
++            let words: Vec<u32> = halves.chunks(2).map(|pair| pair[0] as u32 | (pair[1] as u32) << 16).collect();
++            buffer.reply(&mut system.memory, 0x0016, &words);
+             true
+         }
+         // GetSoundVolume
+@@ -307,23 +338,64 @@ pub fn update(system: &mut System, input: InputState) {
+     }
+ 
+     // the sensors report the tilt and how fast it changes, tracked whether they're on or not, titles that turn one on wait for its event
+-    let (gravity, rate) = motion(&mut system.services.hid, input.tilt);
++    // while a title is reading the motion sensors the C stick turns the console, so a controller's right stick
++    // (or a handheld's gyro mapped onto it) can aim. titles that use motion don't read the C stick for anything else
++    let hid = &mut system.services.hid;
++    if hid.gyroscope_users > 0 || hid.accelerometer_users > 0 {
++        let aim = AIM.lock().map(|aim| *aim).unwrap_or(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++        // a curve, so a little lean aims finely and a full one turns fast
++        let lean = |v: f32| {
++            let v = if v.abs() < LOOK_DEADZONE { 0.0 } else { v.clamp(-1.0, 1.0) };
++            v.signum() * v.abs().powf(1.5)
++        };
++        let speed = aim.stick_speed.to_radians();
++        let dt = 1.0 / SAMPLE_RATE;
++        // right on the stick turns the console right, the way Face Raiders' radar expects
++        let signs = GYROSCOPE_SIGNS.load(Ordering::Relaxed);
++        let flip = |value: f32, bit: u8| if signs & bit == 0 { value } else { -value };
++        // the stick's left and right run the other way from the handheld's own turning, which the player
++        // confirmed against Face Raiders on an ROG Ally X w/ the default mode
++        let turn = flip(-lean(input.c_stick_x) * speed + aim.device_turn[0], 1);
++        let up = flip(lean(input.c_stick_y) * speed + aim.device_turn[1], 2);
++        hid.look[0] = (hid.look[0] + turn * dt) % std::f32::consts::TAU;
++        hid.look[1] = (hid.look[1] + up * dt).clamp(-LOOK_PITCH_LIMIT, LOOK_PITCH_LIMIT);
++    }
++    let [yaw, pitch] = hid.look;
++    let tilt = [input.tilt[0], input.tilt[1] - pitch];
++    let (gravity, rate) = motion(&mut system.services.hid, tilt, yaw);
+     let accelerometer = gravity.map(|g| (g * ONE_G).round().clamp(-32768.0, 32767.0) as i16);
++    // a real gyroscope is never quite still, its readings wobble a unit or so. some titles turn a reading into an axis
++    // to rotate about and stop on one that's exactly zero, so the samples wobble by one unit, back and forth so it
++    // all cancels out and the view never drifts
+     let gyroscope = rate.map(|r| (r * GYROSCOPE_PER_DPS).round().clamp(-32768.0, 32767.0) as i16);
+-    let hid = &system.services.hid;
+-    if hid.accelerometer_users > 0 {
+-        let index = (hid.accelerometer_index + 1) % ACCELEROMETER_SAMPLES;
+-        system.services.hid.accelerometer_index = index;
+-        motion_sample(system, base + ACCELEROMETER_BASE, ACCELEROMETER, index, tick, accelerometer);
++    // as many readings as the sensors give in a frame, a frame's worth of the same turn in each
++    if system.services.hid.accelerometer_users > 0 {
++        let hid = &mut system.services.hid;
++        hid.accelerometer_due += ACCELEROMETER_RATE / SAMPLE_RATE;
++        let count = hid.accelerometer_due.floor();
++        hid.accelerometer_due -= count;
++        for _ in 0..count as u32 {
++            let index = (system.services.hid.accelerometer_index + 1) % ACCELEROMETER_SAMPLES;
++            system.services.hid.accelerometer_index = index;
++            let raw = accelerometer_raw(accelerometer);
++            motion_sample(system, base + ACCELEROMETER_BASE, ACCELEROMETER, index, tick, accelerometer, raw);
++        }
+         if let Some(&event) = objects.get(2) {
+             system.kernel.signal_event(event);
+         }
+     }
+-    let hid = &system.services.hid;
+-    if hid.gyroscope_users > 0 {
+-        let index = (hid.gyroscope_index + 1) % GYROSCOPE_SAMPLES;
+-        system.services.hid.gyroscope_index = index;
+-        motion_sample(system, base + GYROSCOPE_BASE, GYROSCOPE, index, tick, gyroscope);
++    if system.services.hid.gyroscope_users > 0 {
++        let hid = &mut system.services.hid;
++        hid.gyroscope_due += GYROSCOPE_RATE / SAMPLE_RATE;
++        let count = hid.gyroscope_due.floor();
++        hid.gyroscope_due -= count;
++        for _ in 0..count as u32 {
++            let index = (system.services.hid.gyroscope_index + 1) % GYROSCOPE_SAMPLES;
++            system.services.hid.gyroscope_index = index;
++            let wobble = if index % 2 == 0 { 1 } else { -1 };
++            let sample = gyroscope.map(|v| (v as i32 + wobble).clamp(-32768, 32767) as i16);
++            motion_sample(system, base + GYROSCOPE_BASE, GYROSCOPE, index, tick, sample, gyroscope_raw(sample));
++        }
+         if let Some(&event) = objects.get(3) {
+             system.kernel.signal_event(event);
+         }
+@@ -356,14 +428,17 @@ fn rotate(q: Quaternion, [x, y, z]: [f32; 3]) -> [f32; 3] {
+ /// gravity in g and how fast it turns in degrees a second, both the console's way round
+ /// the console turns about the axis across the tilt's direction and lies upright w/ gravity down its y axis,
+ /// like Citra's motion emulation, which titles were tried w/
+-fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
++fn motion(hid: &mut HidState, [x, y]: [f32; 2], yaw: f32) -> ([f32; 3], [f32; 3]) {
+     let angle = x.hypot(y);
+-    let q = if angle > 0.0 {
++    let tilt = if angle > 0.0 {
+         let (sin, cos) = (angle / 2.0).sin_cos();
+         [cos, -y / angle * sin, 0.0, x / angle * sin]
+     } else {
+         [1.0, 0.0, 0.0, 0.0]
+     };
++    // turned round the world's upright axis first, then tilted, so turning never moves gravity
++    let (sin, cos) = (yaw / 2.0).sin_cos();
++    let q = multiply([cos, 0.0, sin, 0.0], tilt);
+     let previous = hid.orientation.replace(q).unwrap_or(q);
+     let inverse = inverse(q);
+     let gravity = rotate(inverse, [0.0, -1.0, 0.0]);
+@@ -375,11 +450,46 @@ fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
+     (gravity, rate)
+ }
+ 
++/// which way the controls turn the console, a bit each for left and right and for up and down, flipped live with
++/// F7 while a game runs. the controls are what flip, never the sensors, so the gyroscope always agrees with gravity
++/// starts on left and right flipped, which is how Face Raiders reads them
++pub static GYROSCOPE_SIGNS: AtomicU8 = AtomicU8::new(1);
++
++/// steps to the next of the four ways the controls can turn the console, and names it
++pub fn cycle_gyroscope_signs() -> String {
++    let next = (GYROSCOPE_SIGNS.load(Ordering::Relaxed) + 1) % 4;
++    GYROSCOPE_SIGNS.store(next, Ordering::Relaxed);
++    gyroscope_signs_name()
++}
++
++/// the current way, for the window's title
++pub fn gyroscope_signs_name() -> String {
++    let signs = GYROSCOPE_SIGNS.load(Ordering::Relaxed);
++    let sign = |bit: u8| if signs & bit == 0 { '+' } else { '-' };
++    format!("aim mode {} (turn {}, up/down {})", signs + 1, sign(1), sign(2))
++}
++
++/// how often the console's sensors report, a second, the gyroscope's and the accelerometer's.
++/// titles that add up the gyroscope's readings expect this many of them, fewer turn the view too little
++const GYROSCOPE_RATE: f32 = 101.0;
++const ACCELEROMETER_RATE: f32 = 104.0;
++
++/// the raw readings kept next to each ring, which the console keeps in the sensor chip's own axes:
++/// the accelerometer's x, z, y doubled with x and z the other way, the gyroscope's x, z, y with y the other way
++fn accelerometer_raw([x, y, z]: [i16; 3]) -> [i16; 3] {
++    let double = |v: i16| v.saturating_mul(2);
++    [double(x).saturating_neg(), double(z).saturating_neg(), double(y)]
++}
++
++fn gyroscope_raw([x, y, z]: [i16; 3]) -> [i16; 3] {
++    [x, z, y.saturating_neg()]
++}
++
+ /// writes a motion sensor's sample as both its raw one and entry index
+-fn motion_sample(system: &mut System, section: u32, which: usize, index: u32, tick: u64, sample: [i16; 3]) {
++fn motion_sample(system: &mut System, section: u32, which: usize, index: u32, tick: u64, sample: [i16; 3], raw: [i16; 3]) {
+     write_section_header(system, section, which, index, tick);
+-    for at in [section + 0x18, section + MOTION_ENTRIES + index * 6] {
+-        for (i, value) in sample.iter().enumerate() {
++    for (at, values) in [(section + 0x18, raw), (section + MOTION_ENTRIES + index * 6, sample)] {
++        for (i, value) in values.iter().enumerate() {
+             put16(system, at + i as u32 * 2, *value as u16);
+         }
+     }
+@@ -397,7 +507,7 @@ mod tests {
+     #[test]
+     fn untilted_the_console_reads_upright_and_still() {
+         let mut hid = HidState::default();
+-        let (gravity, rate) = motion(&mut hid, [0.0, 0.0]);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], 0.0);
+         assert!(close(gravity, [0.0, -1.0, 0.0]));
+         assert!(close(rate, [0.0, 0.0, 0.0]));
+     }
+@@ -407,13 +517,13 @@ mod tests {
+     fn a_tilt_moves_gravity_and_holding_it_stops_the_turning() {
+         let quarter = std::f32::consts::FRAC_PI_2;
+         let mut hid = HidState::default();
+-        motion(&mut hid, [quarter, 0.0]);
+-        let (gravity, rate) = motion(&mut hid, [quarter, 0.0]);
++        motion(&mut hid, [quarter, 0.0], 0.0);
++        let (gravity, rate) = motion(&mut hid, [quarter, 0.0], 0.0);
+         assert!(close(gravity, [-1.0, 0.0, 0.0]) || close(gravity, [1.0, 0.0, 0.0]), "{gravity:?}");
+         assert!(close(rate, [0.0, 0.0, 0.0]));
+         let mut hid = HidState::default();
+-        motion(&mut hid, [0.0, quarter]);
+-        let (gravity, _) = motion(&mut hid, [0.0, quarter]);
++        motion(&mut hid, [0.0, quarter], 0.0);
++        let (gravity, _) = motion(&mut hid, [0.0, quarter], 0.0);
+         assert!(close(gravity, [0.0, 0.0, -1.0]) || close(gravity, [0.0, 0.0, 1.0]), "{gravity:?}");
+     }
+ 
+@@ -421,12 +531,32 @@ mod tests {
+     #[test]
+     fn tilting_turns_as_fast_as_the_tilt_changes() {
+         let mut hid = HidState::default();
+-        motion(&mut hid, [0.0, 0.0]);
++        motion(&mut hid, [0.0, 0.0], 0.0);
+         let step = 0.01f32;
+-        let (_, rate) = motion(&mut hid, [step, 0.0]);
++        let (_, rate) = motion(&mut hid, [step, 0.0], 0.0);
+         let expected = step.to_degrees() * SAMPLE_RATE;
+         let speed = rate.iter().map(|r| r * r).sum::<f32>().sqrt();
+         assert!((speed - expected).abs() < expected * 0.01, "{speed} against {expected}");
+         assert!(rate[0].abs() < 1e-3 && rate[1].abs() < 1e-3, "{rate:?}");
+     }
++
++    /// turning round on the spot reads as a turn about the upright axis and leaves gravity alone
++    #[test]
++    fn turning_round_turns_about_the_upright_axis() {
++        let step = 0.05;
++        let mut hid = HidState::default();
++        motion(&mut hid, [0.0, 0.0], 0.0);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], step);
++        assert!(close(gravity, [0.0, -1.0, 0.0]), "{gravity:?}");
++        let expected = step.to_degrees() * SAMPLE_RATE;
++        assert!((rate[1].abs() - expected).abs() < 1.0, "{rate:?}");
++        assert!(rate[0].abs() < 1e-2 && rate[2].abs() < 1e-2, "{rate:?}");
++    }
++
++    /// the raw readings are in the sensor chip's own axes, the rings in the console's
++    #[test]
++    fn the_raw_readings_are_in_the_chips_axes() {
++        assert_eq!(accelerometer_raw([1, 2, 3]), [-2, -6, 4]);
++        assert_eq!(gyroscope_raw([1, 2, 3]), [1, 3, -2]);
++    }
+ }
+diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
+index b60cb43..a5e7900 100644
+--- a/crates/zakuro-gpu/src/backend/mod.rs
++++ b/crates/zakuro-gpu/src/backend/mod.rs
+@@ -98,6 +98,29 @@ pub enum ScreenLayout {
+     BottomOnly,
+     /// the top screen big, the bottom one small at its lower right
+     LargeTop,
++    /// the top screen alone, w/ the bottom one small over its lower right corner
++    TopWithInset,
++    /// the top screen alone, w/ the part of the bottom one set_bottom_piece names drawn where it says over it
++    TopWithPiece,
++}
++
++/// a part of the bottom screen shown over the top one, both as fractions: from is x, y, width and height in the
++/// bottom screen, to is where it goes in the top screen's picture
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct BottomPiece {
++    pub from: [f32; 4],
++    pub to: [f32; 4],
++}
++
++static BOTTOM_PIECE: std::sync::Mutex<Option<BottomPiece>> = std::sync::Mutex::new(None);
++
++/// the part of the bottom screen TopWithPiece shows from now on, none shows the top screen alone
++pub fn set_bottom_piece(piece: Option<BottomPiece>) {
++    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = piece;
++}
++
++pub fn bottom_piece() -> Option<BottomPiece> {
++    *BOTTOM_PIECE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+ }
+ 
+ /// the orientation of both screens, north is up
+@@ -160,7 +183,7 @@ impl ScreenLayout {
+         match self {
+             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
+             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
+-            ScreenLayout::TopOnly => (top_width, 240.0),
++            ScreenLayout::TopOnly | ScreenLayout::TopWithInset | ScreenLayout::TopWithPiece => (top_width, 240.0),
+             ScreenLayout::BottomOnly => (320.0, 240.0),
+             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
+         }
+@@ -171,6 +194,9 @@ impl ScreenLayout {
+ /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
+ pub const TOP_WIDTH: f32 = 400.0;
+ 
++/// how big the bottom screen shows over the top one's corner, of the console's size
++const INSET_SCALE: f32 = 0.34;
++
+ /// the bottom screen's size next to the big top one, half the console's
+ const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
+ 
+@@ -223,6 +249,21 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+             })
+         }
+         ScreenLayout::TopOnly => None,
++        ScreenLayout::TopWithPiece => bottom_piece().map(|piece| {
++            let [x, y, width, height] = piece.to;
++            Viewport { x: x * top_w * scale, y: y * 240.0 * scale, width: width * top_w * scale, height: height * 240.0 * scale }
++        }),
++        ScreenLayout::TopWithInset => {
++            // a third of the top screen's height, a little in from its corner
++            let small = scale * INSET_SCALE;
++            let margin = 6.0 * scale;
++            Some(Viewport {
++                x: top_w * scale - 320.0 * small - margin,
++                y: 240.0 * scale - 240.0 * small - margin,
++                width: 320.0 * small,
++                height: 240.0 * small,
++            })
++        }
+         ScreenLayout::BottomOnly => Some(Viewport {
+             x: 0.0,
+             y: 0.0,
+@@ -382,6 +423,16 @@ mod tests {
+         (viewport.x, viewport.y, viewport.width, viewport.height)
+     }
+ 
++    #[test]
++    fn the_inset_sits_in_the_top_screens_lower_right() {
++        let (top, bottom) = layout(1920, 1080, ScreenLayout::TopWithInset, ScreenOrientation::North, 240.0 * 16.0 / 9.0, false);
++        let (top, bottom) = (top.unwrap(), bottom.unwrap());
++        assert!((top.width - 1920.0).abs() < 1.0 && (top.height - 1080.0).abs() < 1.0, "{top:?}");
++        assert!(bottom.x + bottom.width <= top.x + top.width && bottom.y + bottom.height <= top.y + top.height, "{bottom:?}");
++        assert!(bottom.x > top.width / 2.0 && bottom.y > top.height / 2.0, "{bottom:?}");
++        assert!((bottom.width / bottom.height - 320.0 / 240.0).abs() < 1e-3);
++    }
++
+     #[test]
+     fn layout_keeps_the_aspect_ratio_and_centers() {
+         // a window exactly 400x480 needs no scaling or offset
+diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
+index 2fac461..456826b 100644
+--- a/crates/zakuro-gpu/src/backend/vulkan.rs
++++ b/crates/zakuro-gpu/src/backend/vulkan.rs
+@@ -754,13 +754,25 @@ impl VulkanPresenter {
+                 vk::SubpassContents::INLINE,
+             );
+             // each screen's set and place in its image
+-            let crop = |index: usize| match sources[index] {
+-                Source::Nothing => None,
+-                Source::Own => Some((self.screens[index].descriptor, WHOLE)),
+-                Source::Gpu(gpu) => {
+-                    let [x, y, width, height] = gpu.area;
+-                    let [left, top, right, bottom] = gpu.bounds;
+-                    Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
++            let piece = if self.arrangement == ScreenLayout::TopWithPiece { super::bottom_piece() } else { None };
++            let crop = |index: usize| {
++                let found = match sources[index] {
++                    Source::Nothing => None,
++                    Source::Own => Some((self.screens[index].descriptor, WHOLE)),
++                    Source::Gpu(gpu) => {
++                        let [x, y, width, height] = gpu.area;
++                        let [left, top, right, bottom] = gpu.bounds;
++                        Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
++                    }
++                };
++                // the bottom screen's piece alone, its part of the picture
++                match (found, piece) {
++                    (Some((set, [x, y, width, height, left, top, right, bottom])), Some(piece)) if index == 1 => {
++                        let [fx, fy, fw, fh] = piece.from;
++                        let (x, y, width, height) = (x + fx * width, y + fy * height, fw * width, fh * height);
++                        Some((set, [x, y, width, height, left.max(x), top.max(y), right.min(x + width), bottom.min(y + height)]))
++                    }
++                    (found, _) => found,
+                 }
+             };
+             let places = place(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right);
+diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
+index 2b4a1e9..8ba04da 100644
+--- a/crates/zakuro-gpu/src/lib.rs
++++ b/crates/zakuro-gpu/src/lib.rs
+@@ -20,11 +20,12 @@ pub mod shader;
+ pub mod state;
+ pub mod tev;
+ pub mod texture;
++pub mod widescreen;
+ 
+ use format::ColorFormat;
+ pub use interpolation::Matches;
+ use registers::*;
+-pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
++pub use backend::{bottom_piece, layout, place, set_bottom_piece, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
+ #[cfg(feature = "vulkan")]
+ pub use device::SharedDevice;
+@@ -1087,6 +1088,36 @@ impl Gpu {
+     /// kept out of write_internal, where every write paid for the stack a draw needs
+     #[inline(never)]
+     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
++        // widescreen: the top screen's 3D projection drawn wider for this draw, the game's own put back after
++        let unwidened = self.widen_projection();
++        self.draw_shaded(memory, renderer, indexed);
++        if let Some(uniforms) = unwidened {
++            self.vertex_shader.float_uniforms = uniforms;
++        }
++    }
++
++    /// widens the vertex shader's perspective projections when the draw's for the top screen and widescreen's on,
++    /// giving back the game's own to put back after
++    fn widen_projection(&mut self) -> Option<Box<[shader::Vec4; shader::FLOAT_UNIFORMS]>> {
++        if std::env::var_os("ZAKURO_WS_DEBUG").is_some() {
++            widescreen::debug(self.internal[REG_FRAMEBUFFER_DIMENSIONS], &self.vertex_shader.float_uniforms);
++        }
++        if !widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS]) {
++            return None;
++        }
++        let mut wider = self.vertex_shader.float_uniforms.clone();
++        let count = widescreen::widen(&mut wider);
++        if count == 0 {
++            return None;
++        }
++        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            log::info!("widescreen: drawing the top screen's 3D wider, {count} projection(s) in this draw");
++        }
++        Some(std::mem::replace(&mut self.vertex_shader.float_uniforms, wider))
++    }
++
++    fn draw_shaded<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
+         if self.scouting {
+             self.prepare_shaders();
+             let handed = raster::hand_out(
+diff --git a/crates/zakuro-gpu/src/pack.rs b/crates/zakuro-gpu/src/pack.rs
+index d454dc0..9b809a6 100644
+--- a/crates/zakuro-gpu/src/pack.rs
++++ b/crates/zakuro-gpu/src/pack.rs
+@@ -132,7 +132,15 @@ impl Pack {
+             Hashing::Bytes => Hashing::Rows,
+             Hashing::Rows => Hashing::Bytes,
+         };
+-        [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
++        let found = [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned());
++        if found.is_some() {
++            static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            let hits = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++            if hits == 1 || hits == 100 || hits == 1000 {
++                log::info!("the texture pack replaced {hits} textures so far");
++            }
++        }
++        found
+     }
+ }
+ 
+diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
+new file mode 100644
+index 0000000..590e3cd
+--- /dev/null
++++ b/crates/zakuro-gpu/src/widescreen.rs
+@@ -0,0 +1,147 @@
++//! widescreen for games that never had it: the top screen's 3D drawn wider, so a 16:9 top screen shows more of the
++//! scene instead of stretching it
++//!
++//! a game hands the vertex shader its projection as four rows of float uniforms. a perspective one, alone or already
++//! multiplied into the model and view, has a last row that isn't (0, 0, 0, 1), and on the top screen its across row
++//! is 240/400 the length of its up and down one. scaling that across row by 5:3 over the wider shape draws that much
++//! more of the scene into the same 400 pixels, which the presenter then shows that much wider. flat 2D projections,
++//! the HUD's and menus', have the plain last row and are left alone, so they keep their shape
++
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use crate::shader::{Vec4, FLOAT_UNIFORMS};
++
++/// the top screen's shape as width over height, 0 for the console's own, which turns this off
++static ASPECT: AtomicU32 = AtomicU32::new(0);
++
++/// the console's top screen, 400 by 240
++const CONSOLE_ASPECT: f32 = 400.0 / 240.0;
++
++/// how close a matrix's across row has to be to 240/400 of its up and down one
++const TOLERANCE: f32 = 0.01;
++
++/// sets the shape the top screen's shown at, width over height, the console's own 5:3 or less turning widescreen off
++pub fn set_aspect(aspect: f32) {
++    let aspect = if aspect > CONSOLE_ASPECT + 0.01 { aspect } else { 0.0 };
++    ASPECT.store(aspect.to_bits(), Ordering::Relaxed);
++}
++
++fn aspect() -> Option<f32> {
++    let aspect = f32::from_bits(ASPECT.load(Ordering::Relaxed));
++    (aspect > 0.0).then_some(aspect)
++}
++
++/// is this draw going to the top screen, a 240 by 400 buffer, the console's screens being on their sides
++pub fn draws_top_screen(dimensions: u32) -> bool {
++    let width = dimensions & 0x7FF;
++    let height = ((dimensions >> 12) & 0x3FF) + 1;
++    // some games (Mario & Luigi: Dream Team) draw it into a 256 by 416 one and copy the 240 by 400 out
++    (width == 240 && height == 400) || (width == 256 && height == 416)
++}
++
++/// logs each new buffer size drawn to, and the projection-like matrices drawn with, once each (ZAKURO_WS_DEBUG)
++pub fn debug(dimensions: u32, uniforms: &[Vec4; FLOAT_UNIFORMS]) {
++    use std::sync::Mutex;
++    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
++    let width = dimensions & 0x7FF;
++    let height = ((dimensions >> 12) & 0x3FF) + 1;
++    let mut found = Vec::new();
++    let mut i = 0;
++    while i + 4 <= FLOAT_UNIFORMS {
++        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
++        let (a, b, depth, w) = (length(rows[0]), length(rows[1]), length(rows[2]), length(rows[3]));
++        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 && rows[3][3].abs() < 0.5 {
++            found.push(format!("c{i} ratio {:.4} rows {:?}", a.min(b) / a.max(b), rows.map(|r| r.map(|v| (v * 1000.0).round() / 1000.0))));
++            i += 4;
++            continue;
++        }
++        i += 1;
++    }
++    let key = format!("{width}x{height} {}", found.iter().map(|f| f.split(" rows").next().unwrap_or("").to_owned()).collect::<Vec<_>>().join(";"));
++    let mut seen = SEEN.lock().unwrap();
++    if seen.len() < 60 && !seen.contains(&key) {
++        seen.push(key);
++        log::info!("ws-debug: buffer {width}x{height}, perspectives: {}", found.join(" | "));
++    }
++}
++
++fn length([x, y, z, _]: Vec4) -> f32 {
++    (x * x + y * y + z * z).sqrt()
++}
++
++/// widens every perspective projection in the uniforms, giving back how many it changed. none while it's off
++pub fn widen(uniforms: &mut [Vec4; FLOAT_UNIFORMS]) -> usize {
++    let Some(aspect) = aspect() else { return 0 };
++    let squeeze = CONSOLE_ASPECT / aspect;
++    let expected = 1.0 / CONSOLE_ASPECT;
++    let mut widened = 0;
++    let mut i = 0;
++    while i + 4 <= FLOAT_UNIFORMS {
++        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
++        let (a, b, depth, w) = (length(rows[0]), length(rows[1]), length(rows[2]), length(rows[3]));
++        // a perspective's last row reaches into x, y or z, and its depth row's there too
++        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 {
++            let (across, ratio) = if a < b { (i, a / b) } else { (i + 1, b / a) };
++            if (ratio - expected).abs() < TOLERANCE {
++                uniforms[across] = uniforms[across].map(|v| v * squeeze);
++                widened += 1;
++                // its four rows are spoken for
++                i += 4;
++                continue;
++            }
++        }
++        i += 1;
++    }
++    widened
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn with_matrix(at: usize, rows: [Vec4; 4]) -> Box<[Vec4; FLOAT_UNIFORMS]> {
++        let mut uniforms = Box::new([[0.0; 4]; FLOAT_UNIFORMS]);
++        uniforms[at..at + 4].copy_from_slice(&rows);
++        uniforms
++    }
++
++    /// a top screen perspective, turned on its side like the console's, the across row 0.6 of the other
++    fn perspective() -> [Vec4; 4] {
++        let cot = 1.5;
++        [[0.0, cot, 0.0, 0.0], [-cot * 0.6, 0.0, 0.0, 0.0], [0.0, 0.0, -1.01, -2.0], [0.0, 0.0, -1.0, 0.0]]
++    }
++
++    #[test]
++    fn a_perspective_is_drawn_wider() {
++        set_aspect(16.0 / 9.0);
++        let mut uniforms = with_matrix(4, perspective());
++        assert_eq!(widen(&mut uniforms), 1);
++        let squeeze = (400.0 / 240.0) / (16.0 / 9.0);
++        assert!((uniforms[5][0] - (-1.5 * 0.6 * squeeze)).abs() < 1e-5, "{:?}", uniforms[5]);
++        assert_eq!(uniforms[4], [0.0, 1.5, 0.0, 0.0], "the up and down row stays");
++    }
++
++    #[test]
++    fn the_hud_keeps_its_shape() {
++        set_aspect(16.0 / 9.0);
++        // 400 by 240 flat, its last row plain
++        let ortho = [[0.0, 2.0 / 240.0, 0.0, -1.0], [-2.0 / 400.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
++        let mut uniforms = with_matrix(0, ortho);
++        assert_eq!(widen(&mut uniforms), 0);
++        assert_eq!(uniforms[1], ortho[1]);
++    }
++
++    #[test]
++    fn the_consoles_own_shape_changes_nothing() {
++        set_aspect(400.0 / 240.0);
++        let mut uniforms = with_matrix(0, perspective());
++        assert_eq!(widen(&mut uniforms), 0);
++        set_aspect(16.0 / 9.0);
++    }
++
++    #[test]
++    fn only_the_top_screens_buffer_counts() {
++        assert!(draws_top_screen(240 | (399 << 12) | 1 << 24));
++        assert!(!draws_top_screen(240 | (319 << 12) | 1 << 24));
++    }
++}
+diff --git a/crates/zakuro/Cargo.toml b/crates/zakuro/Cargo.toml
+index d03c9ab..f7e663f 100644
+--- a/crates/zakuro/Cargo.toml
++++ b/crates/zakuro/Cargo.toml
+@@ -44,6 +44,8 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-v4l
+ 
+ [target.'cfg(windows)'.dependencies]
+ nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
++# the handheld's own gyroscope, through Windows' sensors
++windows = { version = "0.62", features = ["Devices_Sensors", "Foundation"] }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong
+diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
+index c1278b1..cc082bc 100644
+--- a/crates/zakuro/src/cli.rs
++++ b/crates/zakuro/src/cli.rs
+@@ -38,6 +38,8 @@ pub struct Options {
+     pub state_save: Option<String>,
+     /// start the game from this state, booting as usual when it won't load
+     pub state_load: Option<String>,
++    /// the game's update, a file anywhere, over the one beside the game
++    pub update: Option<String>,
+ }
+ 
+ const USAGE: &str = "\
+@@ -76,6 +78,10 @@ options:
+   --fast-forward <n>               fast forward at most n times the console's speed
+   --state-save <file>              with --headless, save the state to file after the frames
+   --state-load <file>              start the game from a state saved to file
++  --update <file>                  the game's decrypted update, when it isn't
++                                   in the game's folder
++  --recompile <rom> [update]       recompile the game (w/ its update), then exit
++  --title-id <rom>                 print the game's title id, then exit
+   --data <dir>                     where saves live (default: the system's
+                                    place for data, ~/.local/share/zakuro,
+                                    ~/Library/Application Support/zakuro or
+@@ -107,6 +113,7 @@ pub fn parse() -> Result<Options, String> {
+         fast_forward: None,
+         state_save: None,
+         state_load: None,
++        update: None,
+     };
+ 
+     let mut args = std::env::args().skip(1);
+@@ -155,6 +162,7 @@ pub fn parse() -> Result<Options, String> {
+             "--focus-pad" => options.focus_pad = true,
+             "--state-save" => options.state_save = Some(args.next().ok_or("--state-save needs a file")?),
+             "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
++            "--update" => options.update = Some(args.next().ok_or("--update needs a file")?),
+             "--fast-forward" => {
+                 let times = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n >= 2);
+                 options.fast_forward = Some(times.ok_or("--fast-forward takes a speed of 2 or more")?);
+diff --git a/crates/zakuro/src/device_gyro.rs b/crates/zakuro/src/device_gyro.rs
+new file mode 100644
+index 0000000..55dde36
+--- /dev/null
++++ b/crates/zakuro/src/device_gyro.rs
+@@ -0,0 +1,155 @@
++//! the computer's own gyroscope, a handheld PC's like the ROG Ally's, turning the console for games that aim by it
++//!
++//! read through Windows' sensors on a thread of its own, which averages what it reads between frames so a quick
++//! flick isn't missed. the turn is taken round the way gravity points, so it's a turn however the handheld's held
++
++use std::sync::{Arc, Mutex};
++
++/// turning slower than this, in degrees a second, is the sensor's own drift and reads as still.
++/// an ROG Ally X's reads about 0.06 to 0.18 lying still, so just above that
++const STILL: f64 = 0.2;
++
++/// what the thread has added up since the last frame took it: right and up in degrees a second, and how many readings
++type Sums = Arc<Mutex<([f64; 2], u32)>>;
++
++pub struct DeviceGyro {
++    sums: Option<Sums>,
++}
++
++impl DeviceGyro {
++    /// starts reading the gyroscope, or says once there's none and reads as still from then on
++    pub fn open() -> DeviceGyro {
++        let sums: Sums = Arc::new(Mutex::new(([0.0; 2], 0)));
++        match imp::start(sums.clone()) {
++            Ok(()) => {
++                log::info!("aiming with the computer's gyroscope");
++                DeviceGyro { sums: Some(sums) }
++            }
++            Err(why) => {
++                log::warn!("no gyroscope to aim with, {why}");
++                DeviceGyro { sums: None }
++            }
++        }
++    }
++
++    /// how fast the computer's turned right and up since the last call, in radians a second
++    pub fn take_turn(&mut self) -> [f32; 2] {
++        let Some(sums) = &self.sums else { return [0.0; 2] };
++        let Ok(mut sums) = sums.lock() else { return [0.0; 2] };
++        let ([right, up], count) = std::mem::take(&mut *sums);
++        if count == 0 {
++            return [0.0; 2];
++        }
++        [(right / count as f64).to_radians() as f32, (up / count as f64).to_radians() as f32]
++    }
++}
++
++/// right and up from a reading in degrees a second, about the device's x (across the screen), y (up it) and
++/// z (out of it), w/ gravity as the accelerometer has it, in g, pointing down
++fn turn(rate: [f64; 3], gravity: Option<[f64; 3]>) -> [f64; 2] {
++    // upright's opposite gravity, or up the screen when there's no accelerometer
++    let up = gravity
++        .map(|[x, y, z]| [-x, -y, -z])
++        .and_then(|up| {
++            let length = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
++            (length > 0.3).then(|| up.map(|v| v / length))
++        })
++        .unwrap_or([0.0, 1.0, 0.0]);
++    // the turn round upright and the tip across the screen, the signs as Face Raiders on an ROG Ally X wants them
++    let round = rate[0] * up[0] + rate[1] * up[1] + rate[2] * up[2];
++    let still = |v: f64| if v.abs() < STILL { 0.0 } else { v };
++    [-still(round), -still(rate[0])]
++}
++
++#[cfg(windows)]
++mod imp {
++    use super::{turn, Sums};
++    use windows::Devices::Sensors::{Accelerometer, Gyrometer};
++
++    pub fn start(sums: Sums) -> Result<(), String> {
++        let (ready, opened) = std::sync::mpsc::channel();
++        std::thread::Builder::new()
++            .name("gyroscope".into())
++            .spawn(move || {
++                let gyro = match Gyrometer::GetDefault() {
++                    Ok(gyro) => gyro,
++                    Err(error) => {
++                        let _ = ready.send(Err(format!("Windows has none ({error})")));
++                        return;
++                    }
++                };
++                let fastest = gyro.MinimumReportInterval().unwrap_or(10).max(4);
++                let _ = gyro.SetReportInterval(fastest);
++                let accel = Accelerometer::GetDefault().ok();
++                if let Some(accel) = &accel {
++                    let _ = accel.SetReportInterval(accel.MinimumReportInterval().unwrap_or(10).max(4));
++                }
++                let _ = ready.send(Ok(()));
++                let mut moved = false;
++                loop {
++                    if let Ok(reading) = gyro.GetCurrentReading() {
++                        let rate = [
++                            reading.AngularVelocityX().unwrap_or(0.0),
++                            reading.AngularVelocityY().unwrap_or(0.0),
++                            reading.AngularVelocityZ().unwrap_or(0.0),
++                        ];
++                        let gravity = accel.as_ref().and_then(|accel| accel.GetCurrentReading().ok()).and_then(|reading| {
++                            Some([reading.AccelerationX().ok()?, reading.AccelerationY().ok()?, reading.AccelerationZ().ok()?])
++                        });
++                        let [right, up] = turn(rate, gravity);
++                        if !moved && (right != 0.0 || up != 0.0) {
++                            moved = true;
++                            log::info!(
++                                "the gyroscope sees the handheld turn, {right:.1} right and {up:.1} up a second, from {rate:.1?} w/ gravity {gravity:.2?}"
++                            );
++                        }
++                        if let Ok(mut sums) = sums.lock() {
++                            sums.0[0] += right;
++                            sums.0[1] += up;
++                            sums.1 += 1;
++                        }
++                    }
++                    std::thread::sleep(std::time::Duration::from_millis(5));
++                }
++            })
++            .map_err(|error| error.to_string())?;
++        opened.recv().map_err(|error| error.to_string())?
++    }
++}
++
++#[cfg(not(windows))]
++mod imp {
++    use super::Sums;
++
++    pub fn start(_sums: Sums) -> Result<(), String> {
++        Err("reading one is only done on Windows".into())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// held upright, turning round the screen's up axis turns, the other way round from the sensor's sign
++    #[test]
++    fn held_upright_a_turn_round_the_screen_turns() {
++        let [right, up] = turn([0.0, 90.0, 0.0], Some([0.0, -1.0, 0.0]));
++        assert_eq!((right, up), (-90.0, 0.0));
++    }
++
++    /// tipped back like a handheld's held, the same turn of the body splits across the device's axes and still reads whole
++    #[test]
++    fn tipped_back_a_body_turn_still_reads_whole() {
++        let tip = 45f64.to_radians();
++        let (sin, cos) = tip.sin_cos();
++        // gravity half down the screen and half into it, a turn about upright shows on both y and z
++        let [right, _] = turn([0.0, 90.0 * cos, 90.0 * sin], Some([0.0, -cos, -sin]));
++        assert!((right + 90.0).abs() < 1e-6, "{right}");
++    }
++
++    /// a sensor's drift doesn't turn anything
++    #[test]
++    fn drift_reads_as_still() {
++        assert_eq!(turn([0.1, -0.15, 0.05], Some([0.0, -1.0, 0.0])), [0.0, 0.0]);
++    }
++}
+diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
+index 301e984..54dd896 100644
+--- a/crates/zakuro/src/lib.rs
++++ b/crates/zakuro/src/lib.rs
+@@ -3,6 +3,7 @@
+ 
+ mod audio;
+ mod camera;
++mod device_gyro;
+ mod cli;
+ mod gamepad;
+ mod gui;
+@@ -15,6 +16,7 @@ mod pro_controller;
+ mod recompile;
+ mod report;
+ mod settings;
++mod smart_layout;
+ mod zig;
+ 
+ use std::path::{Path, PathBuf};
+@@ -69,6 +71,31 @@ pub fn run(linked: Option<Linked>) {
+ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+     report::init();
+ 
++    // zakuro --recompile <rom> [update]: recompiles the game w/ the update given or the one beside it, then exits
++    // zakuro --title-id <rom>: prints the game's title id, then exits
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() == 3 && args[1] == "--title-id" {
++        std::process::exit(match zakuro_fs::Title::load(Path::new(&args[2])) {
++            Ok(title) => {
++                println!("{:016X}", title.program_id());
++                0
++            }
++            Err(error) => {
++                eprintln!("zakuro: the game can't be read, {error}");
++                1
++            }
++        });
++    }
++    if (args.len() == 3 || args.len() == 4) && args[1] == "--recompile" {
++        std::process::exit(match recompile::now(Path::new(&args[2]), args.get(3).map(Path::new)) {
++            Ok(()) => 0,
++            Err(error) => {
++                eprintln!("zakuro: recompiling failed, {error}");
++                1
++            }
++        });
++    }
++
+     let options = match cli::parse() {
+         Ok(options) => options,
+         Err(message) => {
+@@ -122,6 +149,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         audio: None,
+         mouse_down: false,
+         tilting_from: None,
++        device_gyro: None,
+         cursor: (0.0, 0.0),
+         last_title_update: Instant::now(),
+         next_frame: Instant::now(),
+@@ -143,6 +171,11 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+         dlp_own: None,
+         wireless_reboot: None,
+         maximized_before_full_screen: false,
++        inset: false,
++        smart: smart_layout::Smart::default(),
++        smart_next: None,
++        bottom_off: false,
++        right_stick_down: None,
+         resize_after_full_screen: false,
+     };
+ 
+@@ -323,9 +356,75 @@ fn run_headless(system: &mut System, frames: u64) {
+     let start = Instant::now();
+     let mut outcome = FrameOutcome::Completed;
+     let mut ran = 0;
++    // ZAKURO_DUMP=dir writes both screens as PNGs every ZAKURO_DUMP_EVERY frames (300), and the modules loaded
++    let dump = std::env::var_os("ZAKURO_DUMP").map(PathBuf::from);
++    let every: u64 = std::env::var("ZAKURO_DUMP_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(300);
++    if let Some(dir) = &dump {
++        let _ = std::fs::create_dir_all(dir);
++    }
++    let mut modules_before = String::new();
++    // ZAKURO_SMART=1 tells what the smart layout would show, and the dumps get a picture of it
++    let smart_on = std::env::var_os("ZAKURO_SMART").is_some();
++    let mut smart = smart_layout::Smart::default();
++    let script = std::env::var_os("ZAKURO_SCRIPT").map(|path| headless_script(Path::new(&path))).unwrap_or_default();
+     for _ in 0..frames {
++        let mut input = zakuro_core::services::hid::InputState::default();
++        for step in script.iter().filter(|step| ran >= step.0 && ran < step.0 + step.1) {
++            input.buttons |= step.2;
++            if step.3.is_some() {
++                input.touch = step.3;
++            }
++            input.circle_x += step.4 .0;
++            input.circle_y += step.4 .1;
++        }
++        system.set_input(input);
+         outcome = system.run_frame();
+         ran += 1;
++        let modules = system.cro.modules.iter().map(|module| module.name.as_str()).collect::<Vec<_>>().join(",");
++        if modules != modules_before {
++            println!("frame {ran}: modules [{modules}]");
++            modules_before = modules;
++        }
++        if smart_on && ran % 6 == 0 {
++            let names: Vec<&str> = modules_before.split(',').collect();
++            let bottom = system.read_screen(zakuro_common::Screen::Bottom);
++            if let Some(view) = smart.update(smart_layout::decide(&names, &bottom, 240.0 * 16.0 / 9.0, false, false)) {
++                println!("frame {ran}: smart layout: {}", view.name);
++            }
++        }
++        if let (Some(dir), Some(view)) = (dump.as_ref().filter(|_| ran % every == 0 && smart_on), smart.shown) {
++            // the top screen at 16:9 w/ the piece over it, like the window shows it
++            let (top, bottom) = (system.read_screen(zakuro_common::Screen::Top), system.read_screen(zakuro_common::Screen::Bottom));
++            let (width, height) = (427u32, 240u32);
++            let mut shown = vec![0u8; (width * height * 4) as usize];
++            for y in 0..height {
++                for x in 0..width {
++                    let (u, v) = ((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
++                    let mut pixel = { let at = (((v * 240.0) as usize) * 400 + (u * 400.0) as usize) * 4; [top[at], top[at + 1], top[at + 2]] };
++                    if let (zakuro_gpu::ScreenLayout::TopWithPiece, Some(piece)) = (view.layout, view.piece) {
++                        let [tx, ty, tw, th] = piece.to;
++                        if u >= tx && u < tx + tw && v >= ty && v < ty + th {
++                            let (bu, bv) = (piece.from[0] + (u - tx) / tw * piece.from[2], piece.from[1] + (v - ty) / th * piece.from[3]);
++                            let at = (((bv * 240.0) as usize).min(239) * 320 + ((bu * 320.0) as usize).min(319)) * 4;
++                            pixel = [bottom[at], bottom[at + 1], bottom[at + 2]];
++                        }
++                    }
++                    let at = ((y * width + x) * 4) as usize;
++                    shown[at..at + 4].copy_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
++                }
++            }
++            let path = dir.join(format!("{ran:06}_view.png"));
++            let _ = image::save_buffer(&path, &shown, width, height, image::ExtendedColorType::Rgba8);
++        }
++        if let Some(dir) = dump.as_ref().filter(|_| ran % every == 0) {
++            for (screen, name) in [(zakuro_common::Screen::Top, "top"), (zakuro_common::Screen::Bottom, "bottom")] {
++                let pixels = system.read_screen(screen);
++                let path = dir.join(format!("{ran:06}_{name}.png"));
++                if let Err(error) = image::save_buffer(&path, &pixels, screen.width(), screen.height(), image::ExtendedColorType::Rgba8) {
++                    eprintln!("could not write {}, {error}", path.display());
++                }
++            }
++        }
+         if outcome != FrameOutcome::Completed {
+             break;
+         }
+@@ -345,6 +444,44 @@ fn run_headless(system: &mut System, frames: u64) {
+     }
+ }
+ 
++/// a headless run's inputs, a line each: <frame> <frames held> <what>, what being buttons joined by +
++/// (A B X Y L R START SELECT UP DOWN LEFT RIGHT), "touch <x> <y>" or "stick <x> <y>", # starts a comment
++/// "repeat <every> <times>" after a line repeats it
++fn headless_script(path: &Path) -> Vec<(u64, u64, zakuro_core::services::hid::PadState, Option<(u16, u16)>, (f32, f32))> {
++    use zakuro_core::services::hid::PadState;
++    let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("the script {} can't be read, {error}", path.display()));
++    let mut steps = Vec::new();
++    for line in text.lines() {
++        let words: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
++        if words.is_empty() {
++            continue;
++        }
++        if words[0] == "repeat" {
++            let (every, times): (u64, u64) = (words[1].parse().unwrap(), words[2].parse().unwrap());
++            let last = *steps.last().expect("repeat after a step");
++            for n in 1..=times {
++                let mut step: (u64, u64, PadState, Option<(u16, u16)>, (f32, f32)) = last;
++                step.0 += every * n;
++                steps.push(step);
++            }
++            continue;
++        }
++        let (frame, held): (u64, u64) = (words[0].parse().expect("a frame"), words[1].parse().expect("frames held"));
++        let mut step = (frame, held, PadState::empty(), None, (0.0, 0.0));
++        match words[2] {
++            "touch" => step.3 = Some((words[3].parse().unwrap(), words[4].parse().unwrap())),
++            "stick" => step.4 = (words[3].parse().unwrap(), words[4].parse().unwrap()),
++            buttons => {
++                for button in buttons.split('+') {
++                    step.2 |= PadState::from_name(&button.to_uppercase()).unwrap_or_else(|| panic!("no button {button}"));
++                }
++            }
++        }
++        steps.push(step);
++    }
++    steps
++}
++
+ /// a game being played
+ struct Running {
+     system: System,
+@@ -394,6 +531,8 @@ struct App {
+     settings: Settings,
+     /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
+     active: Settings,
++    /// the computer's own gyroscope, opened the first time a game wants it
++    device_gyro: Option<device_gyro::DeviceGyro>,
+     linked: Option<Linked>,
+     /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
+     overlay: Option<Box<dyn GameOverlay>>,
+@@ -467,6 +606,14 @@ struct App {
+     wireless_reboot: Option<[u8; 16]>,
+     /// the window was maximized when it went full screen, leaving full screen brings that back
+     maximized_before_full_screen: bool,
++    /// the bottom screen shown small over the top one's corner, the right stick's click turning it on and off
++    inset: bool,
++    /// the smart layout's view, and one to put to use after the frame
++    smart: smart_layout::Smart,
++    smart_next: Option<smart_layout::View>,
++    /// the smart layout's bottom screen turned off, by holding the right stick in, and when it went down
++    bottom_off: bool,
++    right_stick_down: Option<Instant>,
+     /// the layout or the scale changed while the window was full screen, which kept its size,
+     /// so leaving full screen fits the window to them
+     resize_after_full_screen: bool,
+@@ -547,7 +694,7 @@ impl ApplicationHandler for App {
+         match backend {
+             Ok((window, mut backend)) => {
+                 log::info!("presenting with the {} backend", backend.name());
+-                backend.set_layout(self.layout.screens());
++                backend.set_layout(self.screens());
+                 backend.set_orientation(self.orientation.screen_orientation());
+                 backend.set_top_width(self.active.top_shape.width());
+                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
+@@ -701,9 +848,15 @@ impl App {
+         let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
+         let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
+         self.active = self.settings.for_game(program_id);
++        self.apply_widescreen();
++        // the smart layout starts over w/ each game
++        self.smart = smart_layout::Smart::default();
++        self.smart_next = None;
++        zakuro_gpu::set_bottom_piece(None);
+         let started = self.start_game(path);
+         if started.is_err() {
+             self.active = self.settings.clone();
++            self.apply_widescreen();
+         }
+         self.apply_layout();
+         started
+@@ -724,6 +877,10 @@ impl App {
+             config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
+             config.dlp_child = dlp_child.map(|child| child.path);
+         }
++        // an update named on the command line, wherever it is
++        if let Some(update) = &self.options.update {
++            config.update = Some(PathBuf::from(update));
++        }
+         // a recording starts the clock at a known time, for playing it back
+         let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
+         let clock = zakuro_core::memory::config::host_clock();
+@@ -810,6 +967,7 @@ impl App {
+         self.keyboard.release();
+         // what the game had of its own goes w/ it
+         self.active = self.settings.clone();
++        self.apply_widescreen();
+         self.apply_layout();
+     }
+ 
+@@ -822,6 +980,7 @@ impl App {
+         }
+         self.settings.save();
+         self.active = self.settings.for_game(self.program_id());
++        self.apply_widescreen();
+         self.apply_layout();
+     }
+ 
+@@ -863,6 +1022,10 @@ impl App {
+                 KeyCode::F11 => self.toggle_fullscreen(),
+                 KeyCode::F5 if self.game.is_some() => self.save_state(),
+                 KeyCode::F8 if self.game.is_some() => self.load_state(),
++                KeyCode::F7 if self.game.is_some() => {
++                    let name = zakuro_core::services::hid::cycle_gyroscope_signs();
++                    log::info!("{name}");
++                }
+                 _ => {}
+             }
+         }
+@@ -882,12 +1045,36 @@ impl App {
+ 
+     /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
+     fn poll_gamepads(&mut self) {
++        // the smart layout's right stick: a click shows both screens, holding it in half a second turns the bottom one off or on
++        if let Some(down) = self.right_stick_down {
++            let held = self.gamepads.holding(gilrs::Button::RightThumb);
++            if held && down.elapsed() >= Duration::from_millis(500) {
++                self.right_stick_down = None;
++                self.bottom_off = !self.bottom_off;
++                self.menus.toast = Some((format!("Bottom screen {}", if self.bottom_off { "off" } else { "on" }), Instant::now()));
++                log::info!("the smart layout's bottom screen is {}", if self.bottom_off { "off" } else { "on" });
++            } else if !held {
++                self.right_stick_down = None;
++                self.inset = !self.inset;
++                self.menus.toast = Some((if self.inset { "Both screens" } else { "Screens follow the game" }.to_owned(), Instant::now()));
++            }
++        }
+         for button in self.gamepads.poll() {
+             if let Some(index) = self.menus.rebinding_pad.take() {
+                 if let Some((_, bound)) = self.settings.pad.all_mut().into_iter().nth(index) {
+                     *bound = button;
+                 }
+                 self.apply_settings();
++            } else if button == gilrs::Button::RightThumb && self.game.is_some() && self.active.smart_layout {
++                // a click or a hold, told apart when it's let go or held long enough
++                self.right_stick_down = Some(Instant::now());
++            } else if button == gilrs::Button::RightThumb && self.game.is_some() && self.layout == Screens::TopOnly {
++                self.inset = !self.inset;
++                log::info!("the bottom screen's corner picture is {}", if self.inset { "on" } else { "off" });
++                let screens = self.screens();
++                if let Some(backend) = &mut self.backend {
++                    backend.set_layout(screens);
++                }
+             } else if button == gilrs::Button::Mode && self.game.is_some() {
+                 self.menus.menu_open = !self.menus.menu_open;
+                 self.keyboard.release();
+@@ -895,6 +1082,17 @@ impl App {
+         }
+     }
+ 
++    /// how the screens are arranged now, the top screen alone getting the bottom one in its corner when that's on
++    fn screens(&self) -> zakuro_gpu::ScreenLayout {
++        if let Some(view) = self.view() {
++            view.layout
++        } else if self.inset && self.layout == Screens::TopOnly {
++            zakuro_gpu::ScreenLayout::TopWithInset
++        } else {
++            self.layout.screens()
++        }
++    }
++
+     /// is the pointer busy w/ something other than the game
+     fn pointer_taken(&self, consumed: bool) -> bool {
+         consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
+@@ -904,7 +1102,10 @@ impl App {
+     fn touch(&mut self) {
+         let Some(window) = &self.window else { return };
+         let size = window.inner_size();
+-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
++        let orientation = self.shown_orientation();
++        let (_, bottom) = layout(size.width, size.height, self.screens(), orientation.screen_orientation(), self.shown_top_width(), self.active.integer_scale);
++        // a piece of the bottom screen touches where it came from
++        let piece = (self.screens() == zakuro_gpu::ScreenLayout::TopWithPiece).then(zakuro_gpu::bottom_piece).flatten();
+         // w/ the top screen alone there's nothing to touch
+         let Some(bottom) = bottom else {
+             self.keyboard.touch(None);
+@@ -915,12 +1116,16 @@ impl App {
+         let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
+         self.keyboard.touch((self.mouse_down && inside).then(|| {
+             let (u, v) = (x / bottom.width, y / bottom.height);
+-            let (u, v) = match self.orientation {
++            let (u, v) = match orientation {
+                 Orientation::North => (u, v),
+                 Orientation::East => (v, 1.0 - u),
+                 Orientation::South => (1.0 - u, 1.0 - v),
+                 Orientation::West => (1.0 - v, u),
+             };
++            let (u, v) = match piece {
++                Some(piece) => (piece.from[0] + u * piece.from[2], piece.from[1] + v * piece.from[3]),
++                None => (u, v),
++            };
+             (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
+         }));
+     }
+@@ -969,6 +1174,7 @@ impl App {
+     fn apply_settings(&mut self) {
+         self.settings.save();
+         self.active = self.settings.for_game(self.program_id());
++        self.apply_widescreen();
+         if let Some(game) = &mut self.game {
+             if game.system.gpu.interpolates() != self.active.frame_interpolation {
+                 let on = game.system.set_interpolation(self.active.frame_interpolation);
+@@ -1036,6 +1242,12 @@ impl App {
+         }
+     }
+ 
++    /// the game's 3D drawn as wide as the top screen's shown, when that's wider than the console's and it's wanted
++    fn apply_widescreen(&self) {
++        let aspect = if self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
++        zakuro_gpu::widescreen::set_aspect(aspect);
++    }
++
+     /// puts the screens' arrangement and the window scale to use, sizing the window to them
+     fn apply_layout(&mut self) {
+         if let Some(backend) = &mut self.backend {
+@@ -1049,8 +1261,9 @@ impl App {
+             self.layout = self.active.layout;
+             self.orientation = self.active.orientation;
+             self.top_shape = self.active.top_shape;
++            let screens = self.screens();
+             if let Some(backend) = &mut self.backend {
+-                backend.set_layout(self.layout.screens());
++                backend.set_layout(screens);
+                 backend.set_orientation(self.orientation.screen_orientation());
+             }
+             // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
+@@ -1353,9 +1566,9 @@ impl App {
+         // a game waiting on its keyboard waits for the user, not running
+         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
+         let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
+-        // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
++        // Tab or a controller's right trigger when no console button is on it. the right stick's click shows the bottom screen's corner picture
+         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
+-        let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
++        let trigger = [gilrs::Button::RightTrigger2].into_iter().find(|&button| free(button));
+         let pad = self.focused || !self.options.focus_pad;
+         let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+         if fast {
+@@ -1424,7 +1637,12 @@ impl App {
+             }
+             if let Some(window) = &self.window {
+                 let title = match &self.game {
+-                    Some(game) => format!("Zakuro - {} - {}", game.name, game.system.status_line()),
++                    Some(game) => format!(
++                        "Zakuro - {} - {} | {} [F7]",
++                        game.name,
++                        game.system.status_line(),
++                        zakuro_core::services::hid::gyroscope_signs_name()
++                    ),
+                     None => "Zakuro".to_owned(),
+                 };
+                 window.set_title(&title);
+@@ -1443,19 +1661,82 @@ impl App {
+ 
+     /// runs one frame of the game
+     fn emulate(&mut self) {
++        self.emulate_frame();
++        if let Some(view) = self.smart_next.take() {
++            self.apply_view(view);
++        }
++    }
++
++    /// the smart layout's view when it's on and has one
++    fn view(&self) -> Option<smart_layout::View> {
++        if self.active.smart_layout && self.game.is_some() { self.smart.shown } else { None }
++    }
++
++    fn shown_orientation(&self) -> Orientation {
++        self.view().map_or(self.orientation, |view| view.orientation)
++    }
++
++    fn shown_top_width(&self) -> f32 {
++        match self.view() {
++            Some(view) if !view.wide => zakuro_gpu::backend::TOP_WIDTH,
++            _ => self.top_shape.width(),
++        }
++    }
++
++    /// shows the screens like the smart layout's view says
++    fn apply_view(&mut self, view: smart_layout::View) {
++        log::info!("smart layout: {}", view.name);
++        zakuro_gpu::set_bottom_piece(view.piece);
++        let width = if view.wide { self.active.top_shape.width() } else { zakuro_gpu::backend::TOP_WIDTH };
++        let aspect = if view.wide && self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
++        zakuro_gpu::widescreen::set_aspect(aspect);
++        if let Some(backend) = &mut self.backend {
++            backend.set_layout(view.layout);
++            backend.set_orientation(view.orientation.screen_orientation());
++            backend.set_top_width(width);
++        }
++    }
++
++    fn emulate_frame(&mut self) {
+         let Some(game) = &mut self.game else { return };
+-        let input = match &mut game.replay {
++        let mut input = match &mut game.replay {
+             Some(replay) => replay.input(game.frame),
+             // with --focus-pad, a window in front of the game keeps the controller
+             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
+             None => self.gamepads.apply(self.keyboard.state()),
+         };
+         game.frame += 1;
++        if self.active.invert_stick_x {
++            input.c_stick_x = -input.c_stick_x;
++        }
++        if self.active.invert_stick_y {
++            input.c_stick_y = -input.c_stick_y;
++        }
++        let device_turn = if self.active.device_gyro {
++            let gyro = self.device_gyro.get_or_insert_with(device_gyro::DeviceGyro::open);
++            let [right, up] = gyro.take_turn().map(|rate| rate * self.active.device_gyro_sensitivity);
++            let flip = |value: f32, invert: bool| if invert { -value } else { value };
++            [flip(right, self.active.invert_gyro_x), flip(up, self.active.invert_gyro_y)]
++        } else {
++            [0.0; 2]
++        };
++        if let Ok(mut aim) = zakuro_core::services::hid::AIM.lock() {
++            *aim = zakuro_core::services::hid::Aim { stick_speed: self.active.stick_aim_speed, device_turn };
++        }
+         if let Some(recorder) = &mut game.recorder {
+             recorder.record(input);
+         }
+         game.system.set_input(input);
+         let outcome = game.system.run_frame();
++        if self.active.smart_layout && game.frame % 6 == 0 {
++            let modules: Vec<String> = game.system.cro.modules.iter().map(|module| module.name.clone()).collect();
++            let modules: Vec<&str> = modules.iter().map(String::as_str).collect();
++            let bottom = game.system.read_screen(zakuro_common::Screen::Bottom);
++            let view = smart_layout::decide(&modules, &bottom, self.active.top_shape.width(), self.inset, self.bottom_off);
++            if let Some(view) = self.smart.update(view) {
++                self.smart_next = Some(view);
++            }
++        }
+         // the overlay reads the game the program was built on, not another one its library opened
+         let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
+         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
+diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
+index d3478f8..84afb77 100644
+--- a/crates/zakuro/src/menus.rs
++++ b/crates/zakuro/src/menus.rs
+@@ -730,6 +730,8 @@ impl Menus {
+                 filter(ui, &mut settings.filter);
+                 integer_scale(ui, &mut settings.integer_scale);
+                 top_shape(ui, &mut settings.top_shape);
++                ui.checkbox(&mut settings.widescreen_3d, "Draw the 3D wider to fill a wide top screen")
++                    .on_hover_text("Shows more of the scene at the sides instead of stretching it. Menus and the HUD keep their shape.");
+                 stereo_3d(ui, &mut settings.stereo);
+                 let stereo = settings.stereo != Stereo3d::Off;
+                 ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
+@@ -823,6 +825,23 @@ impl Menus {
+                 }
+                 ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
+ 
++                ui.separator();
++                ui.heading("Aiming");
++                ui.label(RichText::new("For games that aim by turning the console, like Face Raiders. F7 flips which way the turns go.").weak());
++                ui.add(egui::Slider::new(&mut settings.stick_aim_speed, 60.0..=720.0).text("Right stick turn speed (degrees a second)"));
++                ui.checkbox(&mut settings.device_gyro, "Aim by turning the handheld itself (its gyroscope)");
++                ui.add_enabled(
++                    settings.device_gyro,
++                    egui::Slider::new(&mut settings.device_gyro_sensitivity, 0.5..=8.0).text("Gyroscope sensitivity"),
++                );
++                ui.horizontal(|ui| {
++                    ui.label("Turn the other way:");
++                    ui.checkbox(&mut settings.invert_stick_x, "stick left/right");
++                    ui.checkbox(&mut settings.invert_stick_y, "stick up/down");
++                    ui.checkbox(&mut settings.invert_gyro_x, "handheld left/right");
++                    ui.checkbox(&mut settings.invert_gyro_y, "handheld up/down");
++                });
++
+                 ui.separator();
+                 ui.heading("Controller");
+                 egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
+index 6d8b6b7..83368b6 100644
+--- a/crates/zakuro/src/recompile.rs
++++ b/crates/zakuro/src/recompile.rs
+@@ -150,6 +150,26 @@ impl Job {
+     }
+ }
+ 
++/// recompiles the game at rom right here, w/ the update found beside it, for the command line
++pub fn now(rom: &Path, given: Option<&Path>) -> Result<(), String> {
++    let program_id = zakuro_fs::Title::load(rom).map_err(|error| error.to_string())?.program_id();
++    let beside = || crate::library::addons_beside(rom).and_then(|(update, _, _)| update).map(|update| update.path);
++    let update = given.map(Path::to_owned).or_else(beside);
++    println!("recompiling {program_id:016X}, update: {update:?}");
++    let compiler = recomp3ds::compile::check(None).map_err(|error| error.to_string())?;
++    let events = |event: Event| {
++        if let Event::Compiled { done, total } = event {
++            if done % 50 == 0 || done == total {
++                println!("compiled {done}/{total}");
++            }
++        } else {
++            println!("{event:?}");
++        }
++    };
++    let stop = AtomicBool::new(false);
++    recompile(rom, update.as_deref(), program_id, "game", None, compiler, &stop, &events).map(|path| println!("installed {}", path.display()))
++}
++
+ /// recompiles the game at rom, its code and its modules the way its update and its mods in data_dir leave them when they change any
+ #[allow(clippy::too_many_arguments)]
+ fn recompile(
+diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
+index 5f8d429..52708ec 100644
+--- a/crates/zakuro/src/settings.rs
++++ b/crates/zakuro/src/settings.rs
+@@ -519,6 +519,8 @@ pub struct GameSettings {
+     #[serde(deserialize_with = "or_default")]
+     pub language: Option<Language>,
+     pub recompiled: Option<bool>,
++    /// the screens arranged by what the game shows, see smart_layout
++    pub smart_layout: Option<bool>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -583,6 +585,22 @@ pub struct Settings {
+     /// what the console's mic hears
+     #[serde(deserialize_with = "or_default")]
+     pub microphone: MicrophoneSource,
++    /// how fast the right stick turns the console at full lean, in degrees a second, for games that aim by turning it
++    pub stick_aim_speed: f32,
++    /// the computer's own gyroscope turns the console too, a handheld PC's like the ROG Ally's
++    pub device_gyro: bool,
++    /// how much the console turns for each degree the computer does
++    pub device_gyro_sensitivity: f32,
++    /// which aiming directions run the other way: the right stick's left and right, its up and down, then the
++    /// handheld's own turning left and right and tipping up and down
++    pub invert_stick_x: bool,
++    pub invert_stick_y: bool,
++    pub invert_gyro_x: bool,
++    pub invert_gyro_y: bool,
++    /// with a top screen wider than the console's, the game's 3D is drawn wider to fill it instead of stretched
++    pub widescreen_3d: bool,
++    /// the screens arranged by what the game shows, see smart_layout, meant to be turned on for a game
++    pub smart_layout: bool,
+     /// the name the player goes by in rooms, the console's own too
+     pub nickname: String,
+     /// the number that tells this console apart over local wireless, made once
+@@ -625,6 +643,15 @@ impl Default for Settings {
+             camera: CameraSource::Webcam,
+             camera_picture: None,
+             microphone: MicrophoneSource::Nothing,
++            stick_aim_speed: zakuro_core::services::hid::DEFAULT_STICK_SPEED,
++            device_gyro: true,
++            device_gyro_sensitivity: 3.0,
++            invert_stick_x: false,
++            invert_stick_y: false,
++            invert_gyro_x: false,
++            invert_gyro_y: false,
++            widescreen_3d: true,
++            smart_layout: false,
+             nickname: String::new(),
+             console_id: 0,
+             room_address: String::new(),
+@@ -662,6 +689,7 @@ impl GameSettings {
+         settings.depth_3d = self.depth_3d.unwrap_or(settings.depth_3d);
+         settings.language = self.language.unwrap_or(settings.language);
+         settings.recompiled = self.recompiled.unwrap_or(settings.recompiled);
++        settings.smart_layout = self.smart_layout.unwrap_or(settings.smart_layout);
+     }
+ }
+ 
+diff --git a/crates/zakuro/src/smart_layout.rs b/crates/zakuro/src/smart_layout.rs
+new file mode 100644
+index 0000000..36efd3b
+--- /dev/null
++++ b/crates/zakuro/src/smart_layout.rs
+@@ -0,0 +1,202 @@
++//! the smart layout, the screens arranged by what the game shows: its subtitles over the top screen when the bottom one
++//! is black but for them, the bottom screen small in a corner while walking around, the top one alone in battles
++//! (their bottom screen's a backdrop), both screens for menus, and both turned
++//! on their side for the battles held like a book. made for Mario & Luigi: Dream Team, whose parts are its modules
++//! (FReal, FDream, BNormal, HugeBattle, Menu...), turned on per game w/ smart_layout
++
++use zakuro_gpu::{BottomPiece, ScreenLayout};
++
++use crate::settings::Orientation;
++
++/// how the screens show for what the game's doing
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct View {
++    pub layout: ScreenLayout,
++    pub orientation: Orientation,
++    pub piece: Option<BottomPiece>,
++    /// the top screen as wide as the settings say, the game's 3D drawn wider, or the console's shape
++    pub wide: bool,
++    /// what it's for, for the log
++    pub name: &'static str,
++}
++
++/// the modules of the game's parts held like a book, both screens turned
++const SIDEWAYS: [&str; 1] = ["HugeBattle"];
++/// the modules of menus, whose bottom screen gets touched
++const MENUS: [&str; 6] = ["Title", "Load", "Save", "Shop", "Menu", "Colosseum"];
++
++/// the modules of battles, whose bottom screen is a backdrop
++const BATTLES: [&str; 1] = ["BNormal"];
++
++/// how big the bottom screen's corner picture is, of the top screen's height
++const CORNER: f32 = 0.3;
++
++/// the view for the modules loaded and the bottom screen's pixels (320 by 240 RGBA), top_width the top screen's
++/// width when wide, both the player's asking for both screens, hidden for the bottom screen off (its subtitles still show)
++pub fn decide(modules: &[&str], bottom: &[u8], top_width: f32, both: bool, hidden: bool) -> View {
++    let view = |layout, piece, name| View { layout, orientation: Orientation::North, piece, wide: true, name };
++    if modules.iter().any(|module| SIDEWAYS.contains(module)) {
++        return View { layout: ScreenLayout::Stacked, orientation: Orientation::West, piece: None, wide: false, name: "both screens on their side" };
++    }
++    let (dark, dim, text) = look(bottom);
++    if dark && !both {
++        return match text {
++            Some([left, top, right, bottom]) => {
++                // the words at the console's size, centered near the top screen's bottom
++                let (width, height) = ((right - left) as f32, (bottom - top) as f32);
++                let to_width = width / top_width;
++                let to = [(1.0 - to_width) / 2.0, (240.0 - 6.0 - height) / 240.0, to_width, height / 240.0];
++                let from = [left as f32 / 320.0, top as f32 / 240.0, width / 320.0, height / 240.0];
++                view(ScreenLayout::TopWithPiece, Some(BottomPiece { from, to }), "subtitles over the top screen")
++            }
++            None => view(ScreenLayout::TopOnly, None, "top screen alone"),
++        };
++    }
++    if both || modules.iter().any(|module| MENUS.contains(module)) {
++        return view(ScreenLayout::SideBySide, None, "both screens");
++    }
++    // the game dims the bottom screen while people talk, and the player can turn it off
++    if dim || hidden || modules.iter().any(|module| BATTLES.contains(module)) {
++        return view(ScreenLayout::TopOnly, None, "top screen alone");
++    }
++    // the map and the like, small in the upper left, where the game's own boxes show only while the bottom screen's black
++    let width = 320.0 * CORNER / top_width;
++    let margin = 6.0;
++    let to = [margin / top_width, margin / 240.0, width, CORNER];
++    view(ScreenLayout::TopWithPiece, Some(BottomPiece { from: [0.0, 0.0, 1.0, 1.0], to }), "bottom screen in the corner")
++}
++
++/// is the bottom screen black but for some words, is it dimmed (nothing on it over about half bright),
++/// and where the words are (left, top, right, bottom, w/ a margin)
++fn look(bottom: &[u8]) -> (bool, bool, Option<[u32; 4]>) {
++    const WIDTH: u32 = 320;
++    const HEIGHT: u32 = 240;
++    if bottom.len() < (WIDTH * HEIGHT * 4) as usize {
++        return (false, false, None);
++    }
++    let (mut dark, mut bright, mut lit) = (0u32, 0u32, 0u32);
++    let mut bounds = [WIDTH, HEIGHT, 0, 0];
++    for y in 0..HEIGHT {
++        for x in 0..WIDTH {
++            let at = ((y * WIDTH + x) * 4) as usize;
++            let [r, g, b] = [bottom[at], bottom[at + 1], bottom[at + 2]];
++            let (low, high) = (r.min(g).min(b), r.max(g).max(b));
++            if high >= 150 {
++                lit += 1;
++            }
++            if high < 40 {
++                dark += 1;
++            } else if low > 150 {
++                bright += 1;
++                bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x + 1), bounds[3].max(y + 1)];
++            }
++        }
++    }
++    let total = WIDTH * HEIGHT;
++    // words cover a few percent of it at most, the rest black
++    let is_dark = dark + bright >= total * 97 / 100 && dark >= total * 85 / 100;
++    // a lit screen always has some white on it, a dimmed one none
++    let dim = !is_dark && lit < total / 100;
++    if !is_dark || bright < 30 {
++        return (is_dark, dim, None);
++    }
++    let margin = 6;
++    let words = [
++        bounds[0].saturating_sub(margin),
++        bounds[1].saturating_sub(margin),
++        (bounds[2] + margin).min(WIDTH),
++        (bounds[3] + margin).min(HEIGHT),
++    ];
++    (true, false, Some(words))
++}
++
++/// keeps the view from flickering, a new one shows once it's been seen twice running, the subtitles' words change at once
++#[derive(Debug, Default)]
++pub struct Smart {
++    pub shown: Option<View>,
++    waiting: Option<(&'static str, u32)>,
++}
++
++impl Smart {
++    /// takes in what decide says now, giving the view to show when it changed
++    pub fn update(&mut self, view: View) -> Option<View> {
++        match self.shown {
++            Some(shown) if shown.name == view.name => {
++                self.waiting = None;
++                (shown != view).then(|| {
++                    self.shown = Some(view);
++                    view
++                })
++            }
++            _ => {
++                let seen = match self.waiting {
++                    Some((name, count)) if name == view.name => count + 1,
++                    _ => 1,
++                };
++                self.waiting = Some((view.name, seen));
++                (seen >= 2 || self.shown.is_none()).then(|| {
++                    self.shown = Some(view);
++                    self.waiting = None;
++                    view
++                })
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn screen(paint: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
++        let mut pixels = Vec::new();
++        for y in 0..240 {
++            for x in 0..320 {
++                let [r, g, b] = paint(x, y);
++                pixels.extend_from_slice(&[r, g, b, 255]);
++            }
++        }
++        pixels
++    }
++
++    #[test]
++    fn words_on_black_go_over_the_top_screen() {
++        let bottom = screen(|x, y| if (100..220).contains(&x) && (110..125).contains(&y) && x % 3 == 0 { [255; 3] } else { [0; 3] });
++        let view = decide(&["FReal"], &bottom, 400.0, false, false);
++        assert_eq!(view.layout, ScreenLayout::TopWithPiece);
++        let piece = view.piece.unwrap();
++        assert!((piece.from[1] - 104.0 / 240.0).abs() < 1e-4, "{piece:?}");
++        assert!(piece.to[1] + piece.to[3] <= 1.0);
++    }
++
++    #[test]
++    fn black_alone_shows_the_top_screen() {
++        assert_eq!(decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false).layout, ScreenLayout::TopOnly);
++    }
++
++    #[test]
++    fn a_map_goes_in_the_corner_and_menus_show_both() {
++        let map = screen(|x, y| [(x % 256) as u8, (y % 256) as u8, 90]);
++        assert_eq!(decide(&["FReal"], &map, 400.0, false, false).name, "bottom screen in the corner");
++        assert_eq!(decide(&["Menu"], &map, 400.0, false, false).layout, ScreenLayout::SideBySide);
++        assert_eq!(decide(&["HugeBattle"], &map, 400.0, false, false).orientation, Orientation::West);
++        assert_eq!(decide(&["FReal"], &map, 400.0, false, true).layout, ScreenLayout::TopOnly);
++    }
++
++    #[test]
++    fn a_dimmed_map_goes_away() {
++        let dimmed = screen(|x, y| [(x % 120) as u8, (y % 120) as u8, 90]);
++        assert_eq!(decide(&["FReal"], &dimmed, 400.0, false, false).layout, ScreenLayout::TopOnly);
++    }
++
++    #[test]
++    fn a_new_view_waits_for_a_second_look() {
++        let mut smart = Smart::default();
++        let map = screen(|x, y| [(x % 256) as u8, (y % 256) as u8, 90]);
++        let corner = decide(&["FReal"], &map, 400.0, false, false);
++        assert!(smart.update(corner).is_some());
++        let alone = decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false);
++        assert!(smart.update(alone).is_none());
++        assert!(smart.update(alone).is_some());
++    }
++}

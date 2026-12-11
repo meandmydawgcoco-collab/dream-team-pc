@@ -1,0 +1,27 @@
+Mario & Luigi: Dream Team on PC  --  BRING YOUR OWN GAME
+==========================================================
+
+This zip contains NO game files. You need your own decrypted copy of the game
+(and optionally its update), dumped from your own 3DS with GodMode9.
+
+1. Double-click "Play Dream Team.exe".
+2. Pick your decrypted game (.cia, .3ds, .cci or .cxi).
+3. Pick its decrypted update (v1.1), or press Cancel to play without it.
+4. The first time, it recompiles the game into PC code (about 20 minutes).
+   If gcc isn't installed, it offers to install it (MSYS2, about 500 MB).
+   After that, every click goes straight to playing.
+
+Controls: your controller works like the 3DS's buttons.
+  Right stick click .......... both screens side by side (click again to go back)
+  Right stick held in ........ bottom screen off / on
+  Esc or the Home button ..... Zakuro's menu
+  F11 ........................ full screen on / off
+
+HD textures (optional, bring your own pack made for Citra or Azahar):
+  powershell -ExecutionPolicy Bypass -File install-texture-pack.ps1 "C:\path\to\pack.zip"
+
+Source, help and the Zakuro patch:
+  https://github.com/meandmydawgcoco-collab/dream-team-pc
+
+Zakuro and 3dsrecomp are by fearkov (MIT, LICENSE-zakuro.txt).
+Mario & Luigi: Dream Team is (c) Nintendo / AlphaDream. Not affiliated with Nintendo.
