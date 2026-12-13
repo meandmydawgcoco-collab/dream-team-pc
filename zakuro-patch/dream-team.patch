@@ -178,7 +178,7 @@ index 0e0f752..69216f5 100644
          0x084C => {
              let archive_id = buffer.get(&mut system.memory, 1);
 diff --git a/crates/zakuro-core/src/services/hid.rs b/crates/zakuro-core/src/services/hid.rs
-index 3dba1ab..9af8859 100644
+index 3dba1ab..ffef6e7 100644
 --- a/crates/zakuro-core/src/services/hid.rs
 +++ b/crates/zakuro-core/src/services/hid.rs
 @@ -1,6 +1,7 @@
@@ -276,7 +276,7 @@ index 3dba1ab..9af8859 100644
 +    }
 +    let [yaw, pitch] = hid.look;
 +    let tilt = [input.tilt[0], input.tilt[1] - pitch];
-+    let (gravity, rate) = motion(&mut system.services.hid, tilt, yaw);
++    let (gravity, rate) = motion(&mut system.services.hid, tilt, yaw, BOOK.load(Ordering::Relaxed));
      let accelerometer = gravity.map(|g| (g * ONE_G).round().clamp(-32768.0, 32767.0) as i16);
 +    // a real gyroscope is never quite still, its readings wobble a unit or so. some titles turn a reading into an axis
 +    // to rotate about and stop on one that's exactly zero, so the samples wobble by one unit, back and forth so it
@@ -323,12 +323,23 @@ index 3dba1ab..9af8859 100644
          if let Some(&event) = objects.get(3) {
              system.kernel.signal_event(event);
          }
-@@ -356,14 +428,17 @@ fn rotate(q: Quaternion, [x, y, z]: [f32; 3]) -> [f32; 3] {
+@@ -352,34 +424,81 @@ fn rotate(q: Quaternion, [x, y, z]: [f32; 3]) -> [f32; 3] {
+     [x, y, z]
+ }
+ 
++/// is the console held like a book, its top screen in the left hand, the way some titles ask for now and then.
++/// the controls' turns stay the player's own right and up, the sensors read them from the side
++pub static BOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// from lying flat to held like a book: the side on the left down, the touch screen facing the player, the top screen on the left
++const BOOK_POSE: Quaternion = [0.5, -0.5, 0.5, -0.5];
++
+ /// what the accelerometer and gyroscope read w/ the console tilted like that,
  /// gravity in g and how fast it turns in degrees a second, both the console's way round
  /// the console turns about the axis across the tilt's direction and lies upright w/ gravity down its y axis,
  /// like Citra's motion emulation, which titles were tried w/
 -fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
-+fn motion(hid: &mut HidState, [x, y]: [f32; 2], yaw: f32) -> ([f32; 3], [f32; 3]) {
++fn motion(hid: &mut HidState, [x, y]: [f32; 2], yaw: f32, book: bool) -> ([f32; 3], [f32; 3]) {
      let angle = x.hypot(y);
 -    let q = if angle > 0.0 {
 +    let tilt = if angle > 0.0 {
@@ -341,9 +352,17 @@ index 3dba1ab..9af8859 100644
 +    let (sin, cos) = (yaw / 2.0).sin_cos();
 +    let q = multiply([cos, 0.0, sin, 0.0], tilt);
      let previous = hid.orientation.replace(q).unwrap_or(q);
-     let inverse = inverse(q);
+-    let inverse = inverse(q);
++    // the world's turn against the console's own axes, which held like a book point another way
++    let held = if book { multiply(q, BOOK_POSE) } else { q };
++    let (turned, inverse) = (inverse(q), inverse(held));
      let gravity = rotate(inverse, [0.0, -1.0, 0.0]);
-@@ -375,11 +450,46 @@ fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
+     // the derivative of q, twice, against q, turns a frame's change into radians a second about the world's axes
+     let change = [q[0] - previous[0], q[1] - previous[1], q[2] - previous[2], q[3] - previous[3]];
+-    let [_, rx, ry, rz] = multiply(change, inverse);
++    let [_, rx, ry, rz] = multiply(change, turned);
+     let degrees = 2.0 * SAMPLE_RATE * 180.0 / std::f32::consts::PI;
+     let rate = rotate(inverse, [rx * degrees, ry * degrees, rz * degrees]);
      (gravity, rate)
  }
  
@@ -393,42 +412,65 @@ index 3dba1ab..9af8859 100644
              put16(system, at + i as u32 * 2, *value as u16);
          }
      }
-@@ -397,7 +507,7 @@ mod tests {
+@@ -397,23 +516,44 @@ mod tests {
      #[test]
      fn untilted_the_console_reads_upright_and_still() {
          let mut hid = HidState::default();
 -        let (gravity, rate) = motion(&mut hid, [0.0, 0.0]);
-+        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], 0.0);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], 0.0, false);
          assert!(close(gravity, [0.0, -1.0, 0.0]));
          assert!(close(rate, [0.0, 0.0, 0.0]));
      }
-@@ -407,13 +517,13 @@ mod tests {
+ 
++    /// held like a book, the side on the left's down and the player's own turns read round the console's other axes
++    #[test]
++    fn held_like_a_book_turns_read_from_the_side() {
++        let mut hid = HidState::default();
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], 0.0, true);
++        // x points to the D-pad's left, y out of the touch screen, z up the D-pad
++        assert!(close(gravity, [1.0, 0.0, 0.0]), "{gravity:?}");
++        assert!(close(rate, [0.0; 3]));
++        // round the player's upright axis, and up
++        let step = 1f32.to_radians() / SAMPLE_RATE;
++        let (_, [x, y, z]) = motion(&mut hid, [0.0, 0.0], step, true);
++        assert!((x + 1.0).abs() < 1e-2 && y.abs() < 1e-2 && z.abs() < 1e-2, "{x} {y} {z}");
++        let mut hid = HidState::default();
++        motion(&mut hid, [0.0, 0.0], 0.0, true);
++        let (_, [x, y, z]) = motion(&mut hid, [0.0, step], 0.0, true);
++        assert!(x.abs() < 1e-2 && y.abs() < 1e-2 && (z + 1.0).abs() < 1e-2, "{x} {y} {z}");
++        // picking it up or putting it down isn't a turn
++        let (_, rate) = motion(&mut hid, [0.0, step], 0.0, false);
++        assert!(close(rate, [0.0; 3]), "{rate:?}");
++    }
++
+     /// tilted a quarter turn, gravity leaves the y axis for the one the tilt went toward, and a steady tilt doesn't turn
+     #[test]
      fn a_tilt_moves_gravity_and_holding_it_stops_the_turning() {
          let quarter = std::f32::consts::FRAC_PI_2;
          let mut hid = HidState::default();
 -        motion(&mut hid, [quarter, 0.0]);
 -        let (gravity, rate) = motion(&mut hid, [quarter, 0.0]);
-+        motion(&mut hid, [quarter, 0.0], 0.0);
-+        let (gravity, rate) = motion(&mut hid, [quarter, 0.0], 0.0);
++        motion(&mut hid, [quarter, 0.0], 0.0, false);
++        let (gravity, rate) = motion(&mut hid, [quarter, 0.0], 0.0, false);
          assert!(close(gravity, [-1.0, 0.0, 0.0]) || close(gravity, [1.0, 0.0, 0.0]), "{gravity:?}");
          assert!(close(rate, [0.0, 0.0, 0.0]));
          let mut hid = HidState::default();
 -        motion(&mut hid, [0.0, quarter]);
 -        let (gravity, _) = motion(&mut hid, [0.0, quarter]);
-+        motion(&mut hid, [0.0, quarter], 0.0);
-+        let (gravity, _) = motion(&mut hid, [0.0, quarter], 0.0);
++        motion(&mut hid, [0.0, quarter], 0.0, false);
++        let (gravity, _) = motion(&mut hid, [0.0, quarter], 0.0, false);
          assert!(close(gravity, [0.0, 0.0, -1.0]) || close(gravity, [0.0, 0.0, 1.0]), "{gravity:?}");
      }
  
-@@ -421,12 +531,32 @@ mod tests {
+@@ -421,12 +561,32 @@ mod tests {
      #[test]
      fn tilting_turns_as_fast_as_the_tilt_changes() {
          let mut hid = HidState::default();
 -        motion(&mut hid, [0.0, 0.0]);
-+        motion(&mut hid, [0.0, 0.0], 0.0);
++        motion(&mut hid, [0.0, 0.0], 0.0, false);
          let step = 0.01f32;
 -        let (_, rate) = motion(&mut hid, [step, 0.0]);
-+        let (_, rate) = motion(&mut hid, [step, 0.0], 0.0);
++        let (_, rate) = motion(&mut hid, [step, 0.0], 0.0, false);
          let expected = step.to_degrees() * SAMPLE_RATE;
          let speed = rate.iter().map(|r| r * r).sum::<f32>().sqrt();
          assert!((speed - expected).abs() < expected * 0.01, "{speed} against {expected}");
@@ -440,8 +482,8 @@ index 3dba1ab..9af8859 100644
 +    fn turning_round_turns_about_the_upright_axis() {
 +        let step = 0.05;
 +        let mut hid = HidState::default();
-+        motion(&mut hid, [0.0, 0.0], 0.0);
-+        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], step);
++        motion(&mut hid, [0.0, 0.0], 0.0, false);
++        let (gravity, rate) = motion(&mut hid, [0.0, 0.0], step, false);
 +        assert!(close(gravity, [0.0, -1.0, 0.0]), "{gravity:?}");
 +        let expected = step.to_degrees() * SAMPLE_RATE;
 +        assert!((rate[1].abs() - expected).abs() < 1.0, "{rate:?}");
@@ -456,13 +498,75 @@ index 3dba1ab..9af8859 100644
 +    }
  }
 diff --git a/crates/zakuro-gpu/shaders/present.frag b/crates/zakuro-gpu/shaders/present.frag
-index 9853395..3ea829d 100644
+index 9853395..abc3b1a 100644
 --- a/crates/zakuro-gpu/shaders/present.frag
 +++ b/crates/zakuro-gpu/shaders/present.frag
-@@ -60,7 +60,26 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
-     return sum / float(taps.x * taps.y);
- }
+@@ -11,7 +11,7 @@ layout(set = 0, binding = 1) uniform sampler2D right_eye;
+ // where the screen lies in the image, its corner and size as texture coords,
+ // then the corners inset by half a texel, which samples stay inside so filtering takes nothing from around it
+ // the whole image when it holds just the screen
+-// then how a screen drawn bigger than its pixels gets filtered, 0 smooth, 1 pixels, 2 sharp
++// then how a screen gets filtered, 0 smooth, 1 pixels, 2 sharp, plus 16 times the res it was drawn at
+ layout(push_constant) uniform Crop {
+     layout(offset = 16) vec4 area;
+     vec4 bounds;
+@@ -28,18 +28,31 @@ layout(push_constant) uniform Crop {
  
+ // a screen drawn bigger than the window shows it gets averaged over every texel a window pixel covers,
+ // smoothing its edges like drawing at a higher res should
+-// one drawn smaller gets filtered as asked
++// one drawn smaller gets filtered as asked, and pixels always shows the console's
+ // a bit over a texel a pixel still counts as one, at 1 to 1 the derivatives land on either side of it
+ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
+     vec2 at = area.xy + uv * area.zw;
+     vec2 size = vec2(textureSize(image, 0));
++    // how the filter's asked for, and how many pixels were drawn for each of the console's, across and down
++    int mode = crop.mode & 15;
++    int scale = max(crop.mode >> 4, 1);
+     vec2 covered = fwidth(at) * size;
++    if (mode == 1 && scale > 1 || mode == 1 && max(covered.x, covered.y) <= 1.001) {
++        // a square for each of the console's own pixels, however many were drawn for it, their average
++        vec2 corner = floor(at * size / float(scale)) * float(scale);
++        int steps = min(scale, 4);
++        vec3 sum = vec3(0.0);
++        for (int y = 0; y < steps; y++) {
++            for (int x = 0; x < steps; x++) {
++                vec2 spot = (corner + (vec2(x, y) + 0.5) / float(steps) * float(scale)) / size;
++                sum += texture(image, clamp(spot, bounds.xy, bounds.zw)).rgb;
++            }
++        }
++        return sum / float(steps * steps);
++    }
+     if (max(covered.x, covered.y) <= 1.001) {
+         vec2 texel = at * size;
+-        if (crop.mode == 1) {
+-            // the nearest texel, its middle sampled
+-            at = (floor(texel) + 0.5) / size;
+-        } else if (crop.mode == 2) {
++        if (mode == 2) {
+             // bilinear between texel centers, its blend squeezed into the one window pixel each texel's edge falls in, at any scale
+             vec2 scale = 1.0 / max(covered, vec2(1e-6));
+             vec2 centred = texel - 0.5;
+@@ -57,10 +70,41 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
+             sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw)).rgb;
+         }
+     }
+-    return sum / float(taps.x * taps.y);
++    vec3 average = sum / float(taps.x * taps.y);
++    if (mode == 2) {
++        // a picture drawn bigger than it's shown has no pixels to keep apart, so its edges get sharpened
++        vec2 apart = covered / size;
++        vec3 around = vec3(0.0);
++        for (int i = 0; i < 4; i++) {
++            vec2 way = i < 2 ? vec2(i * 2 - 1, 0.0) : vec2(0.0, i * 2 - 5);
++            vec2 spot = at + way * apart;
++            around += texture(image, clamp(spot, bounds.xy, bounds.zw)).rgb;
++        }
++        return clamp(average + (average - around / 4.0) * 0.8, 0.0, 1.0);
++    }
++    return average;
++}
++
 +// a backdrop for the space around the screens (mode 3): the screen blurred a lot and darkened
 +vec3 backdrop(sampler2D image, vec4 area, vec4 bounds) {
 +    vec2 at = area.xy + uv * area.zw;
@@ -474,8 +578,8 @@ index 9853395..3ea829d 100644
 +        }
 +    }
 +    return sum / 49.0 * 0.4;
-+}
-+
+ }
+ 
  void main() {
 +#ifndef STEREO
 +    if (crop.mode == 3) {
@@ -487,61 +591,85 @@ index 9853395..3ea829d 100644
      vec3 left = shown(screen, crop.area, crop.bounds);
      vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
 diff --git a/crates/zakuro-gpu/shaders/present.frag.spv b/crates/zakuro-gpu/shaders/present.frag.spv
-index 8bcc79ca182343873a025930528d8c31990fa983..1b5f807e433e70c4f8f8445bbfd78f5ddb258ef0 100644
+index 8bcc79ca182343873a025930528d8c31990fa983..d35317b0bb7b9c095184a988273aa2f84c6c3967 100644
 GIT binary patch
-literal 6984
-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
+literal 10600
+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
 
 literal 5096
 zcmZ9PiFcf36^FkxY3UN$lv1#ukhDO7E;gkLSfMFU!V*Xe*a|9fGBa&MlbM)FLW^4$
@@ -584,11 +712,217 @@ z-?(`DucFHfhxyiZe!mSr0sDdL(f(=T%!@ZD=iT)ld$*M4cOVY|@76BzwSNW<f%PEX
 zhMf7n3G=<9+P+zBWz;*2?p=&}KS!5~divzdkMDr*G1l`7bk`Ga={58{Ape$ri7g*7
 yucw$!Wc2X{y8I1kUB5y%Pd?tsuhHc<@T%OqH-TKhJ174ZurK|7bG7|H(Ek9kgUYS|
 
+diff --git a/crates/zakuro-gpu/shaders/present_stereo.frag.spv b/crates/zakuro-gpu/shaders/present_stereo.frag.spv
+index 1d0766a812f36a2b88dd2101671167c39d4d2b5d..7314e84e824dba3ac702d10cd82d0695519952ff 100644
+GIT binary patch
+literal 10960
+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
+
+literal 7360
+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
+Qo<4+Fmww+|vHu2o8Qg@oOaK4?
+
+diff --git a/crates/zakuro-gpu/src/backend/gl.rs b/crates/zakuro-gpu/src/backend/gl.rs
+index 57b6c42..8a342d4 100644
+--- a/crates/zakuro-gpu/src/backend/gl.rs
++++ b/crates/zakuro-gpu/src/backend/gl.rs
+@@ -35,13 +35,25 @@ uniform sampler2D screen;
+ uniform int mode;
+ vec3 shown(sampler2D image) {
+     vec2 size = vec2(textureSize(image, 0));
++    int scale = max(int(round(size.y / 240.0)), 1);
+     vec2 covered = fwidth(uv) * size;
++    if (mode == 1 && scale > 1 || mode == 1 && max(covered.x, covered.y) <= 1.001) {
++        // a square for each of the console's own pixels, however many were drawn for it, their average
++        vec2 corner = floor(uv * size / float(scale)) * float(scale);
++        int steps = min(scale, 4);
++        vec3 sum = vec3(0.0);
++        for (int y = 0; y < steps; y++) {
++            for (int x = 0; x < steps; x++) {
++                vec2 spot = (corner + (vec2(x, y) + 0.5) / float(steps) * float(scale)) / size;
++                sum += texture(image, spot).rgb;
++            }
++        }
++        return sum / float(steps * steps);
++    }
+     if (max(covered.x, covered.y) <= 1.001) {
+         vec2 texel = uv * size;
+         vec2 at = uv;
+-        if (mode == 1) {
+-            at = (floor(texel) + 0.5) / size;
+-        } else if (mode == 2) {
++        if (mode == 2) {
+             vec2 scale = 1.0 / max(covered, vec2(1e-6));
+             vec2 centred = texel - 0.5;
+             vec2 blend = clamp((fract(centred) - 0.5) * scale + 0.5, 0.0, 1.0);
+@@ -57,7 +69,19 @@ vec3 shown(sampler2D image) {
+             sum += texture(image, uv + offset).rgb;
+         }
+     }
+-    return sum / float(taps.x * taps.y);
++    vec3 average = sum / float(taps.x * taps.y);
++    if (mode == 2) {
++        // a picture drawn bigger than it's shown has no pixels to keep apart, so its edges get sharpened
++        vec2 apart = covered / size;
++        vec3 around = vec3(0.0);
++        for (int i = 0; i < 4; i++) {
++            vec2 way = i < 2 ? vec2(i * 2 - 1, 0.0) : vec2(0.0, i * 2 - 5);
++            vec2 spot = uv + way * apart;
++            around += texture(image, spot).rgb;
++        }
++        return clamp(average + (average - around / 4.0) * 0.8, 0.0, 1.0);
++    }
++    return average;
+ }
+ "#;
+ 
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
-index b60cb43..eee978d 100644
+index b60cb43..a8db478 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
 +++ b/crates/zakuro-gpu/src/backend/mod.rs
-@@ -98,6 +98,58 @@ pub enum ScreenLayout {
+@@ -31,6 +31,8 @@ pub struct GpuScreen {
+     /// then the corners inset by half a texel, filtering stays inside those
+     pub(crate) area: [f32; 4],
+     pub(crate) bounds: [f32; 4],
++    /// how many times the console's res it was drawn at
++    pub(crate) scale: u32,
+ }
+ 
+ /// what's drawn over the screens, a UI, as textured triangles in window pixels
+@@ -98,6 +100,60 @@ pub enum ScreenLayout {
      BottomOnly,
      /// the top screen big, the bottom one small at its lower right
      LargeTop,
@@ -596,6 +930,8 @@ index b60cb43..eee978d 100644
 +    TopWithInset,
 +    /// the top screen alone, w/ the part of the bottom one set_bottom_piece names drawn where it says over it
 +    TopWithPiece,
++    /// the two halves of a giant battle drawn as one wide picture (widescreen::set_giant), the bottom screen's under the top one's
++    Giant,
 +}
 +
 +/// a part of the bottom screen shown over the top one, both as fractions: from is x, y, width and height in the
@@ -647,16 +983,18 @@ index b60cb43..eee978d 100644
  }
  
  /// the orientation of both screens, north is up
-@@ -160,7 +212,7 @@ impl ScreenLayout {
+@@ -160,8 +216,9 @@ impl ScreenLayout {
          match self {
              ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
              ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
 -            ScreenLayout::TopOnly => (top_width, 240.0),
 +            ScreenLayout::TopOnly | ScreenLayout::TopWithInset | ScreenLayout::TopWithPiece => (top_width, 240.0),
              ScreenLayout::BottomOnly => (320.0, 240.0),
++            ScreenLayout::Giant => (TOP_WIDTH, crate::widescreen::GIANT_HALF * 2.0),
              ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
          }
-@@ -171,6 +223,9 @@ impl ScreenLayout {
+     }
+@@ -171,6 +228,9 @@ impl ScreenLayout {
  /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
  pub const TOP_WIDTH: f32 = 400.0;
  
@@ -666,10 +1004,26 @@ index b60cb43..eee978d 100644
  /// the bottom screen's size next to the big top one, half the console's
  const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
  
-@@ -223,6 +278,21 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -190,11 +250,12 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+         scale = scale.floor();
+     }
+ 
++    let layout_top = if arrangement == ScreenLayout::Giant { (TOP_WIDTH, crate::widescreen::GIANT_HALF) } else { (top_w, 240.0) };
+     let top = (arrangement != ScreenLayout::BottomOnly).then_some(Viewport {
+         x: 0.0,
+         y: 0.0,
+-        width: top_w * scale,
+-        height: 240.0 * scale,
++        width: layout_top.0 * scale,
++        height: layout_top.1 * scale,
+     });
+     let bottom = match arrangement {
+         // the bottom screen is narrower, so it's centered under the top one
+@@ -223,6 +284,22 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
              })
          }
          ScreenLayout::TopOnly => None,
++        ScreenLayout::Giant => Some(Viewport { x: 0.0, y: layout_top.1 * scale, width: layout_top.0 * scale, height: layout_top.1 * scale }),
 +        ScreenLayout::TopWithPiece => bottom_piece().map(|piece| {
 +            let [x, y, width, height] = piece.to;
 +            Viewport { x: x * top_w * scale, y: y * 240.0 * scale, width: width * top_w * scale, height: height * 240.0 * scale }
@@ -688,7 +1042,23 @@ index b60cb43..eee978d 100644
          ScreenLayout::BottomOnly => Some(Viewport {
              x: 0.0,
              y: 0.0,
-@@ -382,6 +452,16 @@ mod tests {
+@@ -252,10 +329,11 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+         offset_x = offset_x.floor();
+         offset_y = offset_y.floor();
+     }
+-    let offset = |viewport: Viewport| Viewport {
+-        x: offset_x + viewport.x,
+-        y: offset_y + viewport.y,
+-        ..viewport
++    // edges on whole pixels, or a row neither screen fills shows between two that touch
++    let offset = |viewport: Viewport| {
++        let (x, y) = (offset_x + viewport.x, offset_y + viewport.y);
++        let (left, top) = (x.round(), y.round());
++        Viewport { x: left, y: top, width: (x + viewport.width).round() - left, height: (y + viewport.height).round() - top }
+     };
+     (top.map(offset), bottom.map(offset))
+ }
+@@ -382,6 +460,16 @@ mod tests {
          (viewport.x, viewport.y, viewport.width, viewport.height)
      }
  
@@ -699,14 +1069,14 @@ index b60cb43..eee978d 100644
 +        assert!((top.width - 1920.0).abs() < 1.0 && (top.height - 1080.0).abs() < 1.0, "{top:?}");
 +        assert!(bottom.x + bottom.width <= top.x + top.width && bottom.y + bottom.height <= top.y + top.height, "{bottom:?}");
 +        assert!(bottom.x > top.width / 2.0 && bottom.y > top.height / 2.0, "{bottom:?}");
-+        assert!((bottom.width / bottom.height - 320.0 / 240.0).abs() < 1e-3);
++        assert!((bottom.width / bottom.height - 320.0 / 240.0).abs() < 0.01);
 +    }
 +
      #[test]
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
-index 2fac461..689857c 100644
+index 2fac461..e97a70d 100644
 --- a/crates/zakuro-gpu/src/backend/vulkan.rs
 +++ b/crates/zakuro-gpu/src/backend/vulkan.rs
 @@ -754,17 +754,37 @@ impl VulkanPresenter {
@@ -755,21 +1125,25 @@ index 2fac461..689857c 100644
                  let index = match shown {
                      Shown::Top | Shown::Both => 0,
                      Shown::Bottom => 1,
-@@ -772,7 +792,8 @@ impl VulkanPresenter {
+@@ -772,7 +792,12 @@ impl VulkanPresenter {
                  };
                  let Some((descriptor, area)) = crop(index) else { continue };
                  let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
 -                constants.extend_from_slice(&self.filter.mode().to_le_bytes());
-+                let mode = if blurred { 3 } else { self.filter.mode() };
++                let scale = match sources[index] {
++                    Source::Gpu(gpu) => gpu.scale,
++                    _ => self.screens[index].height / 240,
++                };
++                let mode = if blurred { 3 } else { self.filter.mode() | (scale as i32) << 4 };
 +                constants.extend_from_slice(&mode.to_le_bytes());
                  let (pipeline, layout, set) = if shown == Shown::Both {
                      // then how the eyes show, and the right eye's place
                      let Some((_, right)) = crop(2) else { continue };
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..64ef05e 100644
+index 2b4a1e9..d0a006d 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
-@@ -20,11 +20,12 @@ pub mod shader;
+@@ -20,15 +20,19 @@ pub mod shader;
  pub mod state;
  pub mod tev;
  pub mod texture;
@@ -783,13 +1157,34 @@ index 2b4a1e9..64ef05e 100644
  pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
  #[cfg(feature = "vulkan")]
  pub use device::SharedDevice;
-@@ -1087,6 +1088,36 @@ impl Gpu {
+ 
++/// the registers a giant battle's flat things get another viewport with
++const GIANT_REGISTERS: [usize; 3] = [REG_VIEWPORT_WIDTH, REG_VIEWPORT_HEIGHT, REG_VIEWPORT_XY];
++
+ /// how the GPU reaches guest memory
+ pub trait GpuMemory {
+     fn read(&mut self, addr: u32, out: &mut [u8]);
+@@ -376,6 +380,7 @@ impl Gpu {
+         output_dimensions: u32,
+         flags: u32,
+     ) {
++        widescreen::giant_copied(output_dimensions);
+         let input_width = input_dimensions & 0xFFFF;
+         let input_height = input_dimensions >> 16;
+ 
+@@ -1087,6 +1092,70 @@ impl Gpu {
      /// kept out of write_internal, where every write paid for the stack a draw needs
      #[inline(never)]
      fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
 +        // widescreen: the top screen's 3D projection drawn wider for this draw, the game's own put back after
 +        let unwidened = self.widen_projection();
++        let viewport = self.giant_viewport(memory, indexed);
 +        self.draw_shaded(memory, renderer, indexed);
++        if let Some(registers) = viewport {
++            for (register, value) in GIANT_REGISTERS.into_iter().zip(registers) {
++                self.internal[register] = value;
++            }
++        }
 +        if let Some(uniforms) = unwidened {
 +            self.vertex_shader.float_uniforms = uniforms;
 +        }
@@ -799,13 +1194,22 @@ index 2b4a1e9..64ef05e 100644
 +    /// giving back the game's own to put back after
 +    fn widen_projection(&mut self) -> Option<Box<[shader::Vec4; shader::FLOAT_UNIFORMS]>> {
 +        if std::env::var_os("ZAKURO_WS_DEBUG").is_some() {
-+            widescreen::debug(self.internal[REG_FRAMEBUFFER_DIMENSIONS], &self.vertex_shader.float_uniforms);
++            let half = |register| raster::read_float24(&self.internal[..], register) * 2.0;
++            widescreen::debug(self.internal[REG_FRAMEBUFFER_DIMENSIONS], (half(REG_VIEWPORT_WIDTH), half(REG_VIEWPORT_HEIGHT)), self.internal[REG_COLOR_BUFFER_ADDRESS] << 3, &self.vertex_shader.float_uniforms);
 +        }
 +        if !widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS]) {
 +            return None;
 +        }
++        if !widescreen::on() {
++            return None;
++        }
 +        let mut wider = self.vertex_shader.float_uniforms.clone();
-+        let count = widescreen::widen(&mut wider);
++        let giant = widescreen::giant_awaited() && widescreen::widen_giant(&mut wider);
++        if giant && !widescreen::giant() {
++            // the battle's begun, its wide picture comes w/ the next look at the smart layout
++            return None;
++        }
++        let count = if widescreen::giant() { giant as usize } else { widescreen::widen(&mut wider) };
 +        if count == 0 {
 +            return None;
 +        }
@@ -814,6 +1218,25 @@ index 2b4a1e9..64ef05e 100644
 +            log::info!("widescreen: drawing the top screen's 3D wider, {count} projection(s) in this draw");
 +        }
 +        Some(std::mem::replace(&mut self.vertex_shader.float_uniforms, wider))
++    }
++
++    /// in a wide giant battle, flat things get a viewport that keeps them in their shape and place, but for fades over the whole screen,
++    /// giving back the game's own registers to put back after. they're what draws w/o a depth test
++    fn giant_viewport<M: GpuMemory>(&mut self, memory: &mut M, indexed: bool) -> Option<[u32; 3]> {
++        if !widescreen::giant() || self.internal[REG_DEPTH_COLOR_MASK] & 1 != 0 || !widescreen::draws_top_screen(self.internal[REG_FRAMEBUFFER_DIMENSIONS]) {
++            return None;
++        }
++        let size = |register| raster::read_float24(&self.internal[..], register) * 2.0;
++        let [x, y, width, height] = widescreen::giant_viewport(size(REG_VIEWPORT_WIDTH), size(REG_VIEWPORT_HEIGHT))?;
++        self.prepare_shaders();
++        if raster::covers_screen(&self.internal, &self.vertex_shader, &self.geometry_shader, &self.fixed_attributes, memory, &mut self.resources, indexed) {
++            return None;
++        }
++        let before = GIANT_REGISTERS.map(|register| self.internal[register]);
++        self.internal[REG_VIEWPORT_WIDTH] = shader::isa::encode_float24(width / 2.0);
++        self.internal[REG_VIEWPORT_HEIGHT] = shader::isa::encode_float24(height / 2.0);
++        self.internal[REG_VIEWPORT_XY] = (x.round() as u32 & 0x3FF) | (y.round() as u32 & 0x3FF) << 16;
++        Some(before)
 +    }
 +
 +    fn draw_shaded<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
@@ -841,12 +1264,102 @@ index d454dc0..9b809a6 100644
      }
  }
  
+diff --git a/crates/zakuro-gpu/src/raster.rs b/crates/zakuro-gpu/src/raster.rs
+index 97e2f48..a467a8e 100644
+--- a/crates/zakuro-gpu/src/raster.rs
++++ b/crates/zakuro-gpu/src/raster.rs
+@@ -15,7 +15,7 @@ use crate::shader::{self, ShaderUnit, Vec4};
+ use crate::{format::ColorFormat, GpuMemory};
+ 
+ /// reads a float24 encoded viewport register
+-fn read_float24(registers: &[u32], index: usize) -> f32 {
++pub(crate) fn read_float24(registers: &[u32], index: usize) -> f32 {
+     crate::shader::isa::decode_float24(registers[index])
+ }
+ 
+@@ -827,6 +827,32 @@ fn shading_ahead() -> bool {
+     *ENABLED.get_or_init(|| std::env::var("ZAKURO_SHADE_AHEAD").map_or(true, |value| value != "0"))
+ }
+ 
++/// does a draw of a rectangle or two cover the whole screen, like the fades and flashes over a picture do:
++/// all the way across, and along it at least the bottom screen's 320 of the 400 its viewport may have
++pub(crate) fn covers_screen<M: GpuMemory>(
++    registers: &[u32],
++    vertex_shader: &ShaderUnit,
++    geometry_shader: &ShaderUnit,
++    fixed_attributes: &[Vec4; 16],
++    memory: &mut M,
++    resources: &mut Resources,
++    indexed: bool,
++) -> bool {
++    if registers[REG_VERTEX_COUNT] > 12 {
++        return false;
++    }
++    let scratch = resources.scratch.get_or_insert_with(Box::default);
++    read_indices(registers, memory, scratch, indexed);
++    scratch.plans.update(registers, fixed_attributes);
++    fetch(registers, memory, scratch, indexed);
++    let (shaded, _) = process_vertices(registers, vertex_shader, geometry_shader, &scratch.inputs, None);
++    let reach = |axis: usize| {
++        shaded.iter().map(|vertex| (vertex.clip[axis] / vertex.clip[3]).clamp(-1.0, 1.0)).fold((1.0f32, -1.0f32), |(low, high), v| (low.min(v), high.max(v)))
++    };
++    let (across, along) = (reach(0), reach(1));
++    across.1 - across.0 > 1.96 && along.1 - along.0 > 1.57
++}
++
+ /// the walk ahead's half of a command list's draw
+ /// what draw reads of memory first (the index buffer and the vertices it names) handed w/ the state shading takes
+ /// to another thread, which shades, clips and places them for the real walk's draw
+diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
+index 617c3c5..d90b534 100644
+--- a/crates/zakuro-gpu/src/raster/hardware.rs
++++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -3999,6 +3999,10 @@ impl Hardware {
+             Geometry::Placed { .. } => (0.0, 0.0, width, height),
+         };
+         let y = y + raise as f32;
++        // shrunk flat things in a wide giant battle have their edges on any 16th of a pixel, half of one puts an edge thru the middles
++        // of a finer picture's pixels, which then read the texel past it. half a 16th over, none is, up to 15 times the console's res
++        let off_middles = if crate::widescreen::giant() { 1.0 / 32.0 } else { 0.0 };
++        let (x, y) = (x + off_middles, y + off_middles);
+         let cull = match draw.geometry {
+             Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
+             Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
+@@ -5045,6 +5049,7 @@ impl Hardware {
+         Ok(Some(crate::GpuScreen {
+             view,
+             area: [left / width, top / height, (right - left) / width, (bottom - top) / height],
++            scale,
+             bounds: [(left + 0.5) / width, (top + 0.5) / height, (right - 0.5) / width, (bottom - 0.5) / height],
+         }))
+     }
+diff --git a/crates/zakuro-gpu/src/shader/isa.rs b/crates/zakuro-gpu/src/shader/isa.rs
+index 8716500..79dad96 100644
+--- a/crates/zakuro-gpu/src/shader/isa.rs
++++ b/crates/zakuro-gpu/src/shader/isa.rs
+@@ -278,6 +278,16 @@ fn swizzle(value: [f32; 4], pattern: u32, negate: bool) -> [f32; 4] {
+     out
+ }
+ 
++/// the inverse of [decode_float24], for normal values
++pub fn encode_float24(value: f32) -> u32 {
++    if value == 0.0 {
++        return 0;
++    }
++    let bits = value.to_bits();
++    let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 63;
++    (bits >> 31) << 23 | (exponent as u32 & 0x7F) << 16 | (bits >> 7) & 0xFFFF
++}
++
+ /// decodes the 24 bit float format the shader uses for its uniforms
+ pub fn decode_float24(raw: u32) -> f32 {
+     let raw = raw & 0x00FF_FFFF;
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
-index 0000000..590e3cd
+index 0000000..1c8afc4
 --- /dev/null
 +++ b/crates/zakuro-gpu/src/widescreen.rs
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,267 @@
 +//! widescreen for games that never had it: the top screen's 3D drawn wider, so a 16:9 top screen shows more of the
 +//! scene instead of stretching it
 +//!
@@ -856,7 +1369,7 @@ index 0000000..590e3cd
 +//! more of the scene into the same 400 pixels, which the presenter then shows that much wider. flat 2D projections,
 +//! the HUD's and menus', have the plain last row and are left alone, so they keep their shape
 +
-+use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 +
 +use crate::shader::{Vec4, FLOAT_UNIFORMS};
 +
@@ -888,29 +1401,17 @@ index 0000000..590e3cd
 +    (width == 240 && height == 400) || (width == 256 && height == 416)
 +}
 +
-+/// logs each new buffer size drawn to, and the projection-like matrices drawn with, once each (ZAKURO_WS_DEBUG)
-+pub fn debug(dimensions: u32, uniforms: &[Vec4; FLOAT_UNIFORMS]) {
++/// logs each new projection Dream Team draws with (rows c86 to c89), with the viewport and buffer it's for (ZAKURO_WS_DEBUG)
++pub fn debug(dimensions: u32, viewport: (f32, f32), buffer: u32, uniforms: &[Vec4; FLOAT_UNIFORMS]) {
 +    use std::sync::Mutex;
 +    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-+    let width = dimensions & 0x7FF;
-+    let height = ((dimensions >> 12) & 0x3FF) + 1;
-+    let mut found = Vec::new();
-+    let mut i = 0;
-+    while i + 4 <= FLOAT_UNIFORMS {
-+        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
-+        let (a, b, depth, w) = (length(rows[0]), length(rows[1]), length(rows[2]), length(rows[3]));
-+        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 && rows[3][3].abs() < 0.5 {
-+            found.push(format!("c{i} ratio {:.4} rows {:?}", a.min(b) / a.max(b), rows.map(|r| r.map(|v| (v * 1000.0).round() / 1000.0))));
-+            i += 4;
-+            continue;
-+        }
-+        i += 1;
-+    }
-+    let key = format!("{width}x{height} {}", found.iter().map(|f| f.split(" rows").next().unwrap_or("").to_owned()).collect::<Vec<_>>().join(";"));
++    let (width, height) = (dimensions & 0x7FF, ((dimensions >> 12) & 0x3FF) + 1);
++    let rows: Vec<Vec4> = uniforms[86..90].iter().map(|row| row.map(|v| (v * 1000.0).round() / 1000.0)).collect();
++    let key = format!("{width}x{height} at {buffer:08X} viewport {viewport:?} rows {rows:?}");
 +    let mut seen = SEEN.lock().unwrap();
-+    if seen.len() < 60 && !seen.contains(&key) {
++    if seen.len() < 400 && !seen.contains(&key) {
++        log::info!("ws-debug: {key}");
 +        seen.push(key);
-+        log::info!("ws-debug: buffer {width}x{height}, perspectives: {}", found.join(" | "));
 +    }
 +}
 +
@@ -942,6 +1443,111 @@ index 0000000..590e3cd
 +        i += 1;
 +    }
 +    widened
++}
++
++/// Dream Team's giant battles as one wide picture, both screens' halves drawn out to it
++static GIANT: AtomicBool = AtomicBool::new(false);
++
++/// how far each screen's middle is from the picture's, in half screen heights, the same in all of them: the game
++/// draws both w/ one camera, this far off its axis either way, and leaves out what's behind the hinge between them
++const GIANT_OFFSET: f32 = 1.391;
++
++/// how far the wide picture's edge is from its middle in the same measure: 16:9 w/ the screens' 400 as its height
++const GIANT_REACH: f32 = 400.0 * 16.0 / 9.0 / 240.0;
++
++/// how wide each half of the picture is, in the console's pixels, its height being 400
++pub const GIANT_HALF: f32 = GIANT_REACH * 120.0;
++
++/// the part of the bottom screen's half that the console would show, as the fractions x, y, width and height of it
++pub const GIANT_BOTTOM: [f32; 4] = [0.1, (GIANT_OFFSET - 1.0) / GIANT_REACH, 0.8, 2.0 / GIANT_REACH];
++
++/// turns the wide giant battles on or off
++pub fn set_giant(on: bool) {
++    GIANT.store(on, Ordering::Relaxed);
++}
++
++/// is a giant battle loaded, and has one drawn anything yet. it takes a second, the field's last picture showing meanwhile
++static GIANT_AWAITED: AtomicBool = AtomicBool::new(false);
++static GIANT_DRAWN: AtomicBool = AtomicBool::new(false);
++
++/// says if a giant battle's loaded, giving back if it's drawn anything
++pub fn await_giant(loaded: bool) -> bool {
++    GIANT_AWAITED.store(loaded, Ordering::Relaxed);
++    if !loaded {
++        GIANT_DRAWN.store(false, Ordering::Relaxed);
++    }
++    GIANT_DRAWN.load(Ordering::Relaxed)
++}
++
++pub(crate) fn giant_awaited() -> bool {
++    GIANT_AWAITED.load(Ordering::Relaxed) || giant()
++}
++
++/// does anything get drawn wider now
++pub(crate) fn on() -> bool {
++    giant_awaited() || aspect().is_some()
++}
++
++pub fn giant() -> bool {
++    GIANT.load(Ordering::Relaxed)
++}
++
++/// is the bottom screen's half what draws now, told by its 3D. speech bubbles' tails there get a viewport of the top one's size
++static GIANT_BOTTOM_NOW: AtomicBool = AtomicBool::new(false);
++
++/// a finished picture got copied out, after the bottom screen's the top one's comes next
++pub fn giant_copied(output_dimensions: u32) {
++    if output_dimensions >> 16 == 320 {
++        GIANT_BOTTOM_NOW.store(false, Ordering::Relaxed);
++    }
++}
++
++/// draws a giant battle's 3D out to its screen's half of the wide picture, when it's one of their projections
++pub fn widen_giant(uniforms: &mut [Vec4; FLOAT_UNIFORMS]) -> bool {
++    let mut widened = false;
++    for i in 0..FLOAT_UNIFORMS - 3 {
++        let [up, across, _, w] = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
++        // across the hinge comes first, the screens being on their sides
++        let projects = (w[2] + 1.0).abs() < 1e-3 && w[0].abs() + w[1].abs() + w[3].abs() < 1e-3 && up[0].abs() < 1e-4 && up[1].abs() > 1e-3 && across[0].abs() > 1e-3 && across[1].abs() < 1e-4;
++        if !projects || (up[2].abs() - GIANT_OFFSET).abs() > 0.01 {
++            continue;
++        }
++        let (scale, shift) = giant_map(up[2] > 0.0);
++        GIANT_BOTTOM_NOW.store(up[2] < 0.0, Ordering::Relaxed);
++        for k in 0..4 {
++            uniforms[i][k] = up[k] * scale + w[k] * shift;
++        }
++        // the bottom screen is 320 long, its half of the picture 400
++        let ratio = up[1].abs() / across[0].abs();
++        if ratio < 1.5 {
++            uniforms[i + 1] = across.map(|v| v * 0.8);
++        }
++        widened = true;
++        GIANT_DRAWN.store(true, Ordering::Relaxed);
++    }
++    widened
++}
++
++/// where a place across a screen, -1 to 1, goes in its half of the wide picture: times the first, plus the second
++fn giant_map(top: bool) -> (f32, f32) {
++    let scale = 2.0 / GIANT_REACH;
++    let edge = scale * GIANT_OFFSET - 1.0;
++    (scale, if top { edge } else { -edge })
++}
++
++/// where a giant battle's flat things (words, buttons, health) draw so they stay where the console shows them, at their
++/// own shape: the viewport's x, y, width and height, from the one the game set for the screen
++pub fn giant_viewport(width: f32, height: f32) -> Option<[f32; 4]> {
++    if width != 240.0 || (height != 400.0 && height != 320.0) {
++        return None;
++    }
++    giant_place(height, height == 320.0 || GIANT_BOTTOM_NOW.load(Ordering::Relaxed))
++}
++
++fn giant_place(height: f32, bottom: bool) -> Option<[f32; 4]> {
++    let (scale, shift) = giant_map(!bottom);
++    let (y, squeeze) = if bottom { (32.0, 0.8) } else { (0.0, 1.0) };
++    Some([(1.0 + shift - scale) * 120.0, y, scale * 240.0, squeeze * height])
 +}
 +
 +#[cfg(test)]
@@ -992,6 +1598,33 @@ index 0000000..590e3cd
 +    fn only_the_top_screens_buffer_counts() {
 +        assert!(draws_top_screen(240 | (399 << 12) | 1 << 24));
 +        assert!(!draws_top_screen(240 | (319 << 12) | 1 << 24));
++    }
++
++    /// where a point of the scene lands, across the hinge and along it, -1 to 1
++    fn lands(rows: &[Vec4], [x, y, z]: [f32; 3]) -> (f32, f32) {
++        let dot = |r: Vec4| r[0] * x + r[1] * y + r[2] * z + r[3];
++        (dot(rows[0]) / dot(rows[3]), dot(rows[1]) / dot(rows[3]))
++    }
++
++    /// both halves of the wide picture meet in the middle, and what the console showed is where giant_viewport puts flat things
++    #[test]
++    fn giant_battles_halves_meet() {
++        let zoom = 6.423;
++        let screen = |offset: f32, across: f32| with_matrix(86, [[0.0, zoom, offset, 0.0], [-across, 0.0, 0.0, 0.0], [0.0, 0.0, 1.001, 10.0], [0.0, 0.0, -1.0, 0.0]]);
++        let (mut top, mut bottom) = (screen(GIANT_OFFSET, zoom * 0.6), screen(-GIANT_OFFSET, zoom * 0.75));
++        let (top_before, bottom_before) = (top.clone(), bottom.clone());
++        assert!(widen_giant(&mut top) && widen_giant(&mut bottom));
++        // the camera's own axis is the edge both share, at the same place along it
++        let (a, b) = (lands(&top[86..90], [2.0, 0.0, -10.0]), lands(&bottom[86..90], [2.0, 0.0, -10.0]));
++        assert!((a.0 + 1.0).abs() < 1e-4 && (b.0 - 1.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "{a:?} {b:?}");
++        for (after, before, height, point) in [(&top, &top_before, 400.0, [0.5, 2.0, -10.0]), (&bottom, &bottom_before, 320.0, [0.5, -2.0, -10.0])] {
++            let [x, y, width, tall] = giant_place(height, height == 320.0).unwrap();
++            let (was, is) = (lands(&before[86..90], point), lands(&after[86..90], point));
++            assert!((x + (was.0 + 1.0) / 2.0 * width - (is.0 + 1.0) * 120.0).abs() < 1e-2, "{was:?} {is:?}");
++            assert!((y + (was.1 + 1.0) / 2.0 * tall - (is.1 + 1.0) / 2.0 * height).abs() < 1e-2, "{was:?} {is:?}");
++        }
++        // any other projection is left alone
++        assert!(!widen_giant(&mut with_matrix(86, perspective())));
 +    }
 +}
 diff --git a/crates/zakuro/Cargo.toml b/crates/zakuro/Cargo.toml
@@ -1211,7 +1844,7 @@ index 0000000..55dde36
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..bc9de99 100644
+index 301e984..2f2c115 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -1337,7 +1970,7 @@ index 301e984..bc9de99 100644
          resize_after_full_screen: false,
      };
  
-@@ -320,12 +399,239 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -320,12 +399,250 @@ fn paint_test_pattern(config: Config) -> System {
  }
  
  fn run_headless(system: &mut System, frames: u64) {
@@ -1354,6 +1987,7 @@ index 301e984..bc9de99 100644
 +        let _ = std::fs::create_dir_all(dir);
 +    }
 +    let mut modules_before = String::new();
++    let mut sensors_before = (0, 0);
 +    // ZAKURO_SMART=1 tells what the smart layout would show, and the dumps get a picture of it
 +    let smart_on = std::env::var_os("ZAKURO_SMART").is_some();
 +    let mut smart = smart_layout::Smart::default();
@@ -1379,6 +2013,8 @@ index 301e984..bc9de99 100644
 +            }
 +            input.circle_x += step.4 .0;
 +            input.circle_y += step.4 .1;
++            input.c_stick_x += step.5 .0;
++            input.c_stick_y += step.5 .1;
 +        }
 +        system.set_input(input);
          outcome = system.run_frame();
@@ -1509,6 +2145,11 @@ index 301e984..bc9de99 100644
 +            }
 +        }
 +        let modules = system.cro.modules.iter().map(|module| module.name.as_str()).collect::<Vec<_>>().join(",");
++        let sensors = (system.services.hid.accelerometer_users, system.services.hid.gyroscope_users);
++        if sensors != sensors_before {
++            println!("frame {ran}: motion sensors in use: accelerometer {}, gyroscope {}", sensors.0, sensors.1);
++            sensors_before = sensors;
++        }
 +        if modules != modules_before {
 +            println!("frame {ran}: modules [{modules}]");
 +            modules_before = modules;
@@ -1516,7 +2157,10 @@ index 301e984..bc9de99 100644
 +        if smart_on && ran % 6 == 0 {
 +            let names: Vec<&str> = modules_before.split(',').collect();
 +            let bottom = system.read_screen(zakuro_common::Screen::Bottom);
-+            if let Some(view) = smart.update(smart_layout::decide(&names, &bottom, 240.0 * 16.0 / 9.0, false, false)) {
++            let view = (!smart_layout::giant_loading(&names))
++                .then(|| smart_layout::decide(&names, &bottom, 240.0 * 16.0 / 9.0, false, false, std::env::var_os("ZAKURO_NARROW").is_none()));
++            if let Some(view) = view.and_then(|view| smart.update(view)) {
++                zakuro_gpu::widescreen::set_giant(view.layout == zakuro_gpu::ScreenLayout::Giant);
 +                println!("frame {ran}: smart layout: {}", view.name);
 +            }
 +        }
@@ -1577,14 +2221,14 @@ index 301e984..bc9de99 100644
          if outcome != FrameOutcome::Completed {
              break;
          }
-@@ -345,6 +651,44 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -345,6 +662,45 @@ fn run_headless(system: &mut System, frames: u64) {
      }
  }
  
 +/// a headless run's inputs, a line each: <frame> <frames held> <what>, what being buttons joined by +
-+/// (A B X Y L R START SELECT UP DOWN LEFT RIGHT), "touch <x> <y>" or "stick <x> <y>", # starts a comment
++/// (A B X Y L R START SELECT UP DOWN LEFT RIGHT), "touch <x> <y>", "stick <x> <y>" or "cstick <x> <y>", # starts a comment
 +/// "repeat <every> <times>" after a line repeats it
-+fn headless_script(path: &Path) -> Vec<(u64, u64, zakuro_core::services::hid::PadState, Option<(u16, u16)>, (f32, f32))> {
++fn headless_script(path: &Path) -> Vec<(u64, u64, zakuro_core::services::hid::PadState, Option<(u16, u16)>, (f32, f32), (f32, f32))> {
 +    use zakuro_core::services::hid::PadState;
 +    let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("the script {} can't be read, {error}", path.display()));
 +    let mut steps = Vec::new();
@@ -1597,17 +2241,18 @@ index 301e984..bc9de99 100644
 +            let (every, times): (u64, u64) = (words[1].parse().unwrap(), words[2].parse().unwrap());
 +            let last = *steps.last().expect("repeat after a step");
 +            for n in 1..=times {
-+                let mut step: (u64, u64, PadState, Option<(u16, u16)>, (f32, f32)) = last;
++                let mut step: (u64, u64, PadState, Option<(u16, u16)>, (f32, f32), (f32, f32)) = last;
 +                step.0 += every * n;
 +                steps.push(step);
 +            }
 +            continue;
 +        }
 +        let (frame, held): (u64, u64) = (words[0].parse().expect("a frame"), words[1].parse().expect("frames held"));
-+        let mut step = (frame, held, PadState::empty(), None, (0.0, 0.0));
++        let mut step = (frame, held, PadState::empty(), None, (0.0, 0.0), (0.0, 0.0));
 +        match words[2] {
 +            "touch" => step.3 = Some((words[3].parse().unwrap(), words[4].parse().unwrap())),
 +            "stick" => step.4 = (words[3].parse().unwrap(), words[4].parse().unwrap()),
++            "cstick" => step.5 = (words[3].parse().unwrap(), words[4].parse().unwrap()),
 +            buttons => {
 +                for button in buttons.split('+') {
 +                    step.2 |= PadState::from_name(&button.to_uppercase()).unwrap_or_else(|| panic!("no button {button}"));
@@ -1622,7 +2267,7 @@ index 301e984..bc9de99 100644
  /// a game being played
  struct Running {
      system: System,
-@@ -394,6 +738,8 @@ struct App {
+@@ -394,6 +750,8 @@ struct App {
      settings: Settings,
      /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
      active: Settings,
@@ -1631,7 +2276,7 @@ index 301e984..bc9de99 100644
      linked: Option<Linked>,
      /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
      overlay: Option<Box<dyn GameOverlay>>,
-@@ -425,6 +771,14 @@ struct App {
+@@ -425,6 +783,14 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -1646,7 +2291,7 @@ index 301e984..bc9de99 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -467,6 +821,18 @@ struct App {
+@@ -467,6 +833,18 @@ struct App {
      wireless_reboot: Option<[u8; 16]>,
      /// the window was maximized when it went full screen, leaving full screen brings that back
      maximized_before_full_screen: bool,
@@ -1665,7 +2310,7 @@ index 301e984..bc9de99 100644
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -547,7 +913,7 @@ impl ApplicationHandler for App {
+@@ -547,7 +925,7 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -1674,7 +2319,7 @@ index 301e984..bc9de99 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -614,6 +980,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +992,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -1704,7 +2349,7 @@ index 301e984..bc9de99 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -701,9 +1090,18 @@ impl App {
+@@ -701,9 +1102,19 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -1716,6 +2361,7 @@ index 301e984..bc9de99 100644
 +        self.context = pad_panel::Context::default();
 +        zakuro_gpu::set_bottom_piece(None);
 +        zakuro_gpu::set_backdrop(false);
++        zakuro_gpu::widescreen::set_giant(false);
          let started = self.start_game(path);
          if started.is_err() {
              self.active = self.settings.clone();
@@ -1723,7 +2369,7 @@ index 301e984..bc9de99 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +1122,10 @@ impl App {
+@@ -724,6 +1135,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -1734,7 +2380,7 @@ index 301e984..bc9de99 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1155,8 @@ impl App {
+@@ -753,6 +1168,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -1743,7 +2389,7 @@ index 301e984..bc9de99 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1214,7 @@ impl App {
+@@ -810,6 +1227,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -1751,7 +2397,7 @@ index 301e984..bc9de99 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1227,7 @@ impl App {
+@@ -822,6 +1240,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -1759,7 +2405,7 @@ index 301e984..bc9de99 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1269,10 @@ impl App {
+@@ -863,6 +1282,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -1770,7 +2416,7 @@ index 301e984..bc9de99 100644
                  _ => {}
              }
          }
-@@ -882,12 +1292,61 @@ impl App {
+@@ -882,12 +1305,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -1832,7 +2478,7 @@ index 301e984..bc9de99 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1354,17 @@ impl App {
+@@ -895,6 +1367,17 @@ impl App {
          }
      }
  
@@ -1850,7 +2496,7 @@ index 301e984..bc9de99 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1374,10 @@ impl App {
+@@ -904,7 +1387,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -1862,7 +2508,7 @@ index 301e984..bc9de99 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1388,16 @@ impl App {
+@@ -915,12 +1401,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -1873,6 +2519,13 @@ index 301e984..bc9de99 100644
                  Orientation::South => (1.0 - u, 1.0 - v),
                  Orientation::West => (1.0 - v, u),
              };
++            // a wide giant battle's half shows more than the bottom screen, a touch past its edge is at the edge
++            let (u, v) = if self.screens() == zakuro_gpu::ScreenLayout::Giant {
++                let [x, y, width, height] = zakuro_gpu::widescreen::GIANT_BOTTOM;
++                (((u - x) / width).clamp(0.0, 1.0), ((v - y) / height).clamp(0.0, 1.0))
++            } else {
++                (u, v)
++            };
 +            let (u, v) = match piece {
 +                Some(piece) => (piece.from[0] + u * piece.from[2], piece.from[1] + v * piece.from[3]),
 +                None => (u, v),
@@ -1880,7 +2533,7 @@ index 301e984..bc9de99 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1446,7 @@ impl App {
+@@ -969,6 +1466,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -1888,7 +2541,7 @@ index 301e984..bc9de99 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1514,12 @@ impl App {
+@@ -1036,6 +1534,12 @@ impl App {
          }
      }
  
@@ -1901,7 +2554,7 @@ index 301e984..bc9de99 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1533,9 @@ impl App {
+@@ -1049,8 +1553,9 @@ impl App {
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -1912,7 +2565,7 @@ index 301e984..bc9de99 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1838,15 @@ impl App {
+@@ -1353,11 +1858,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -1931,7 +2584,7 @@ index 301e984..bc9de99 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1874,7 @@ impl App {
+@@ -1385,7 +1894,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -1940,7 +2593,7 @@ index 301e984..bc9de99 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1913,12 @@ impl App {
+@@ -1424,7 +1933,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -1954,7 +2607,7 @@ index 301e984..bc9de99 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1937,97 @@ impl App {
+@@ -1443,19 +1957,99 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -1985,6 +2638,7 @@ index 301e984..bc9de99 100644
 +        log::info!("smart layout: {}", view.name);
 +        zakuro_gpu::set_bottom_piece(view.piece);
 +        zakuro_gpu::set_backdrop(view.backdrop);
++        zakuro_gpu::widescreen::set_giant(view.layout == zakuro_gpu::ScreenLayout::Giant);
 +        let width = if view.wide { self.active.top_shape.width() } else { zakuro_gpu::backend::TOP_WIDTH };
 +        let aspect = if view.wide && self.active.widescreen_3d { self.active.top_shape.width() / 240.0 } else { 0.0 };
 +        zakuro_gpu::widescreen::set_aspect(aspect);
@@ -2045,15 +2699,16 @@ index 301e984..bc9de99 100644
 +            let modules: Vec<String> = game.system.cro.modules.iter().map(|module| module.name.clone()).collect();
 +            let modules: Vec<&str> = modules.iter().map(String::as_str).collect();
 +            let bottom = game.system.read_screen(zakuro_common::Screen::Bottom);
-+            let view = smart_layout::decide(&modules, &bottom, self.active.top_shape.width(), self.inset, self.bottom_off);
-+            if let Some(view) = self.smart.update(view) {
++            let view = (!smart_layout::giant_loading(&modules))
++                .then(|| smart_layout::decide(&modules, &bottom, self.active.top_shape.width(), self.inset, self.bottom_off, self.active.widescreen_3d));
++            if let Some(view) = view.and_then(|view| self.smart.update(view)) {
 +                self.smart_next = Some(view);
 +            }
 +        }
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2183,11 @@ impl App {
+@@ -1611,6 +2205,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -2065,7 +2720,7 @@ index 301e984..bc9de99 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2199,8 @@ impl App {
+@@ -1622,6 +2221,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -2074,7 +2729,7 @@ index 301e984..bc9de99 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2214,22 @@ impl App {
+@@ -1635,17 +2236,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -2099,7 +2754,7 @@ index 301e984..bc9de99 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2242,215 @@ impl App {
+@@ -1658,6 +2264,226 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -2148,10 +2803,11 @@ index 301e984..bc9de99 100644
 +                Row::new("Smart layout", on(self.active.smart_layout), "Screens follow the game: map, subtitles, battles, giant battles."),
 +                Row::new("Layout", Some(self.active.layout.name().to_owned()), "Used when the smart layout is off."),
 +                Row::new("Top screen shape", Some(self.active.top_shape.name().to_owned()), "16:9 fills a wide screen."),
-+                Row::new("Widescreen 3D", on(self.active.widescreen_3d), "The game's 3D drawn wide instead of stretched."),
++                Row::new("Widescreen 3D", on(self.active.widescreen_3d), "The game's 3D drawn wide instead of stretched, giant battles as one 16:9 picture."),
 +                Row::new("Bottom screen", on(!self.bottom_off), "Off hides it in the smart layout. Same as holding the right stick."),
 +                Row::new("Both screens", on(self.inset), "Side by side in the smart layout. Same as clicking the right stick."),
 +                Row::new("Show FPS", on(self.settings.show_fps), ""),
++                Row::new("Filter", Some(self.active.filter.name().to_owned()), "Smooth, sharper edges, or the 3DS's own pixels as squares."),
 +            ],
 +            Tab::TestSpots => {
 +                let id = self.program_id().unwrap_or(0);
@@ -2221,6 +2877,7 @@ index 301e984..bc9de99 100644
 +                        self.smart_next = None;
 +                        zakuro_gpu::set_bottom_piece(None);
 +                        zakuro_gpu::set_backdrop(false);
++                        zakuro_gpu::widescreen::set_giant(false);
 +                    }
 +                    1 => {
 +                        let all = Screens::ALL;
@@ -2243,6 +2900,14 @@ index 301e984..bc9de99 100644
 +                    4 => self.bottom_off = !self.bottom_off,
 +                    5 => self.inset = !self.inset,
 +                    6 => self.settings.show_fps = !self.settings.show_fps,
++                    7 => {
++                        let all = settings::Filter::ALL;
++                        let at = all.iter().position(|&filter| filter == self.active.filter).unwrap_or(0);
++                        let filter = all[cycle(at, all.len())];
++                        if let Some(own) = self.own_settings() {
++                            own.filter = Some(filter);
++                        }
++                    }
 +                    _ => return,
 +                }
 +                self.apply_settings();
@@ -2254,6 +2919,7 @@ index 301e984..bc9de99 100644
 +                } else {
 +                    zakuro_gpu::set_bottom_piece(None);
 +                    zakuro_gpu::set_backdrop(false);
++                    zakuro_gpu::widescreen::set_giant(false);
 +                    let screens = self.screens();
 +                    let orientation = self.orientation.screen_orientation();
 +                    let width = self.active.top_shape.width();
@@ -2315,7 +2981,7 @@ index 301e984..bc9de99 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2476,7 @@ impl App {
+@@ -1683,6 +2509,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -2323,7 +2989,7 @@ index 301e984..bc9de99 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2495,7 @@ impl App {
+@@ -1701,6 +2528,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -2331,7 +2997,7 @@ index 301e984..bc9de99 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2520,9 @@ impl App {
+@@ -1725,6 +2553,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -2342,7 +3008,7 @@ index 301e984..bc9de99 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..84afb77 100644
+index d3478f8..cc3ce2c 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -730,6 +730,8 @@ impl Menus {
@@ -2350,7 +3016,7 @@ index d3478f8..84afb77 100644
                  integer_scale(ui, &mut settings.integer_scale);
                  top_shape(ui, &mut settings.top_shape);
 +                ui.checkbox(&mut settings.widescreen_3d, "Draw the 3D wider to fill a wide top screen")
-+                    .on_hover_text("Shows more of the scene at the sides instead of stretching it. Menus and the HUD keep their shape.");
++                    .on_hover_text("Shows more of the scene at the sides instead of stretching it. Menus and the HUD keep their shape. With the smart layout, giant battles show as one wide picture.");
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
@@ -2378,12 +3044,21 @@ index d3478f8..84afb77 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
+@@ -1070,7 +1089,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+             }
+         })
+         .response
+-        .on_hover_text("How the screens' pixels look scaled up: smooth, sharp with soft edges, or plain squares.");
++        .on_hover_text("How the picture looks in the window: smooth, sharp with crisper edges, or the console's own pixels as plain squares.");
+ }
+ 
+ fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 new file mode 100644
-index 0000000..d9676e7
+index 0000000..ceacaf7
 --- /dev/null
 +++ b/crates/zakuro/src/pad_panel.rs
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,448 @@
 +//! the controller's own menu over the game, X held half a second opens it during gameplay:
 +//! a Cheats tab, codes tested on this game, and a Debug tab of test spots to save and go back to,
 +//! LB and RB go from one tab to the other, the d-pad moves, A picks, B or X closes
@@ -2498,6 +3173,9 @@ index 0000000..d9676e7
 +
 +/// holds the battle cheats back out of battle, called every frame
 +pub fn gate(system: &mut System, context: Context) {
++    // the giant battles are played w/ the console held like a book
++    let book = system.cro.modules.iter().any(|module| module.name == "HugeBattle");
++    zakuro_core::services::hid::BOOK.store(book, std::sync::atomic::Ordering::Relaxed);
 +    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
 +    let known = known(program_id, system.config.update.is_some());
 +    for cheat in &mut system.cheats {
@@ -2962,10 +3640,10 @@ index 5f8d429..52708ec 100644
  
 diff --git a/crates/zakuro/src/smart_layout.rs b/crates/zakuro/src/smart_layout.rs
 new file mode 100644
-index 0000000..2a384d3
+index 0000000..dfc5133
 --- /dev/null
 +++ b/crates/zakuro/src/smart_layout.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,221 @@
 +//! the smart layout, the screens arranged by what the game shows: its subtitles over the top screen when the bottom one
 +//! is black but for them, the bottom screen small in a corner while walking around, the top one alone in battles
 +//! (their bottom screen's a backdrop), both screens for menus, and both turned
@@ -3001,11 +3679,20 @@ index 0000000..2a384d3
 +/// how big the bottom screen's corner picture is, of the top screen's height
 +const CORNER: f32 = 0.3;
 +
++/// is a giant battle still loading, the last picture of what was b4 it showing, best left how it shows
++pub fn giant_loading(modules: &[&str]) -> bool {
++    let giant = modules.iter().any(|module| SIDEWAYS.contains(module));
++    !zakuro_gpu::widescreen::await_giant(giant) && giant
++}
++
 +/// the view for the modules loaded and the bottom screen's pixels (320 by 240 RGBA), top_width the top screen's
-+/// width when wide, both the player's asking for both screens, hidden for the bottom screen off (its subtitles still show)
-+pub fn decide(modules: &[&str], bottom: &[u8], top_width: f32, both: bool, hidden: bool) -> View {
++/// width when wide, giant whether giant battles show as one picture, both the player's asking for both screens, hidden for the bottom screen off (its subtitles still show)
++pub fn decide(modules: &[&str], bottom: &[u8], top_width: f32, both: bool, hidden: bool, giant: bool) -> View {
 +    let view = |layout, piece, name| View { layout, orientation: Orientation::North, piece, wide: true, backdrop: false, name };
 +    if modules.iter().any(|module| SIDEWAYS.contains(module)) {
++        if giant && !both {
++            return View { layout: ScreenLayout::Giant, orientation: Orientation::West, piece: None, wide: false, backdrop: true, name: "a giant battle as one wide picture" };
++        }
 +        // held like a book, the bottom screen in the right hand: the top screen on the left, both turned a quarter left
 +        return View { layout: ScreenLayout::Stacked, orientation: Orientation::West, piece: None, wide: false, backdrop: true, name: "both screens on their side" };
 +    }
@@ -3139,7 +3826,7 @@ index 0000000..2a384d3
 +    #[test]
 +    fn words_on_black_go_over_the_top_screen() {
 +        let bottom = screen(|x, y| if (100..220).contains(&x) && (110..125).contains(&y) && x % 3 == 0 { [255; 3] } else { [0; 3] });
-+        let view = decide(&["FReal"], &bottom, 400.0, false, false);
++        let view = decide(&["FReal"], &bottom, 400.0, false, false, true);
 +        assert_eq!(view.layout, ScreenLayout::TopWithPiece);
 +        let piece = view.piece.unwrap();
 +        assert!((piece.from[1] - 104.0 / 240.0).abs() < 1e-4, "{piece:?}");
@@ -3148,31 +3835,32 @@ index 0000000..2a384d3
 +
 +    #[test]
 +    fn black_alone_shows_the_top_screen() {
-+        assert_eq!(decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false).layout, ScreenLayout::TopOnly);
++        assert_eq!(decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false, true).layout, ScreenLayout::TopOnly);
 +    }
 +
 +    #[test]
 +    fn a_map_goes_in_the_corner_and_menus_show_both() {
 +        let map = screen(|x, y| [(x % 256) as u8, (y % 256) as u8, 90]);
-+        assert_eq!(decide(&["FReal"], &map, 400.0, false, false).name, "bottom screen in the corner");
-+        assert_eq!(decide(&["Menu"], &map, 400.0, false, false).layout, ScreenLayout::SideBySide);
-+        assert_eq!(decide(&["HugeBattle"], &map, 400.0, false, false).orientation, Orientation::West);
-+        assert_eq!(decide(&["FReal"], &map, 400.0, false, true).layout, ScreenLayout::TopOnly);
++        assert_eq!(decide(&["FReal"], &map, 400.0, false, false, true).name, "bottom screen in the corner");
++        assert_eq!(decide(&["Menu"], &map, 400.0, false, false, true).layout, ScreenLayout::SideBySide);
++        assert_eq!(decide(&["HugeBattle"], &map, 400.0, false, false, true).layout, ScreenLayout::Giant);
++        assert_eq!(decide(&["HugeBattle"], &map, 400.0, false, false, false).orientation, Orientation::West);
++        assert_eq!(decide(&["FReal"], &map, 400.0, false, true, true).layout, ScreenLayout::TopOnly);
 +    }
 +
 +    #[test]
 +    fn a_dimmed_map_goes_away() {
 +        let dimmed = screen(|x, y| [(x % 120) as u8, (y % 120) as u8, 90]);
-+        assert_eq!(decide(&["FReal"], &dimmed, 400.0, false, false).layout, ScreenLayout::TopOnly);
++        assert_eq!(decide(&["FReal"], &dimmed, 400.0, false, false, true).layout, ScreenLayout::TopOnly);
 +    }
 +
 +    #[test]
 +    fn a_new_view_waits_for_a_second_look() {
 +        let mut smart = Smart::default();
 +        let map = screen(|x, y| [(x % 256) as u8, (y % 256) as u8, 90]);
-+        let corner = decide(&["FReal"], &map, 400.0, false, false);
++        let corner = decide(&["FReal"], &map, 400.0, false, false, true);
 +        assert!(smart.update(corner).is_some());
-+        let alone = decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false);
++        let alone = decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false, true);
 +        assert!(smart.update(alone).is_none());
 +        assert!(smart.update(alone).is_some());
 +    }

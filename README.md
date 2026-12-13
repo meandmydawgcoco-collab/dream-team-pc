@@ -28,8 +28,10 @@ recompilation. Built and tested on a ROG Xbox Ally X with the European version.
     while the game dims it, during dialogue.
   - **Battles:** the top screen alone (the bottom one is only a backdrop there).
   - **Menus:** both screens side by side, so they can still be touched.
-  - **Giant battles** (held like a book on the 3DS): both screens turned on their side. *Not
-    checked on screen yet, reports welcome.*
+  - **Giant battles** (held like a book on the 3DS): one continuous 16:9 picture. The part of the
+    scene that sat behind the 3DS's hinge, and more to the left and right, is drawn too, and words,
+    buttons and health bars keep their shape. Click the right stick, or turn "Widescreen 3D" off
+    in the X menu, for the original two screens next to each other.
 - **Upscaling:** the launcher sets 5x the 3DS's resolution, which suits a 1080p screen.
 - **HD texture packs** made for Citra or Azahar work (bring your own, see below).
 - **Shader cache:** compiled shaders are kept per game, so later starts don't redo them.
@@ -79,6 +81,7 @@ Your controller works like the 3DS's buttons. On top of that:
 | Input | Does |
 |---|---|
 | Right stick click | Both screens side by side, click again to go back |
+| Right stick, in moves that ask you to turn the 3DS | Turns the 3DS. **F7** flips its directions if they feel the wrong way round |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
 | X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
 | Tapping the PC's touch screen, or the mouse | Touches the bottom screen wherever it shows, drags too |
@@ -137,7 +140,8 @@ setting), **A** picks, **B** closes. The game ignores the controller while it's 
   until a battle starts, so they never write into the field's memory. They're for the EU game with
   its 1.1 update; on other versions the tab only lists cheats from your own Citra cheat file.
 - **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
-  21:9), widescreen 3D, bottom screen on/off, both screens, FPS counter. Saved for this game.
+  21:9), widescreen 3D, filter (Smooth, Sharp, Pixels), bottom screen on/off, both screens, FPS
+  counter. Saved for this game.
 - **Test spots**: jump straight to any of the five giant battles, or warp to 16 areas (8 in the
   real world, 8 dream worlds) to check how the screens look there. They use the game's own
   functions, the ones its story scripts and doors call. Every jump first saves the moment before
@@ -156,8 +160,12 @@ Cheats and test spots can break a save. Use them on a spare save file.
 - The smart layout (`crates/zakuro/src/smart_layout.rs`, per game setting `smart_layout`): it
   picks the layout from the game's loaded modules (field, battle, menu, giant battle) and from
   what's on the bottom screen (black with words, dimmed, lit).
-- A layout that draws a piece of the bottom screen over the top one (Vulkan), and for giant
-  battles both screens sideways with a blurred backdrop filling the sides.
+- Giant battles as one 16:9 picture (`crates/zakuro-gpu/src/widescreen.rs`): the game draws both
+  screens with one camera, so each half's projection is widened out to the middle and the sides.
+- Motion sensors that know when the 3DS is held like a book (`services/hid.rs`).
+- The Sharp and Pixels filters also work when the picture is drawn finer than the window.
+- A layout that draws a piece of the bottom screen over the top one (Vulkan), and for the
+  original giant battle view both screens sideways with a blurred backdrop filling the sides.
 - The controller menu (`crates/zakuro/src/pad_panel.rs`): cheats (battle ones held back outside
   battles), display settings, test spots and save states. Giant battles start through the game's
   own `FieldSystem` function (vtable slot 17), called between frames by `System::call_guest`, which

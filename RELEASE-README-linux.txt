@@ -21,6 +21,7 @@ mods in ~/.local/share/zakuro, settings in ~/.config/zakuro/settings.toml.
 Controls: your controller works like the 3DS's buttons.
   Right stick click .......... both screens side by side (click again to go back)
   Right stick held in ........ bottom screen off / on
+  Right stick ................ turns the 3DS in moves that ask for it (F7 flips it)
   X held, while playing ...... cheats, display, test spots, save states (LB/RB tabs)
   Esc or the Home button ..... Zakuro's menu
   F11 ........................ full screen on / off
