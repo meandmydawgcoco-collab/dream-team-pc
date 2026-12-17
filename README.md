@@ -67,6 +67,28 @@ recompiled game goes in `~/.local/share/3dsrecomp`, saves and mods in `~/.local/
 GitHub's machines build it (see `.github/workflows/linux.yml`); it hasn't been tried on a real
 Linux PC by me yet, so please report how it goes in the issues.
 
+### Portable mode (keep everything next to the exe)
+
+Normally the game's data goes in your user folders on the C: drive: settings, saves, save states,
+texture packs and logs in `%APPDATA%\zakuro`, the recompiled game in `%APPDATA%\3dsrecomp`, and
+the shader cache, the recompiler's work files (about 1 GB) and downloaded tools in
+`%LOCALAPPDATA%\zakuro` and `%LOCALAPPDATA%\3dsrecomp`.
+
+To keep all of it in the folder you unzipped instead (on another drive or a USB stick, say):
+
+1. Make a new folder named **`portable`** next to `zakuro.exe` and `Play Dream Team.exe`.
+2. Double-click **Play Dream Team.exe**. The first time, if you already played before, it offers
+   to **move** your saves, settings, save states, texture packs and recompiled game out of the
+   AppData folders into `portable`. Say `y` to bring them along (nothing needs recompiling then),
+   or `n` to start fresh.
+
+From then on everything is kept in `portable` (its `zakuro` folder holds the saves and settings).
+If no C compiler is installed, it offers to download the free Zig compiler into `portable` instead
+of installing MSYS2 on C:. To go back to normal, move or rename the `portable` folder (your data
+stays inside it; move its `zakuro` and `3dsrecomp` folders back to `%APPDATA%` to keep using it).
+
+Portable mode is for the zip. RecompLauncher keeps its own install and expects the normal folders.
+
 ### Or with RecompLauncher
 
 The release zip carries a `recomplauncher.json`, so [RecompLauncher](https://recomplauncher.com)
@@ -96,7 +118,8 @@ Texture packs for Citra or Azahar work. Get one for your copy of the game yourse
 powershell -ExecutionPolicy Bypass -File install-texture-pack.ps1 "C:\path\to\pack.zip"
 ```
 
-It unpacks into `%APPDATA%\zakuro\mods\<title id>\textures`. The default title id is the
+It unpacks into `%APPDATA%\zakuro\mods\<title id>\textures` (or `portable\zakuro\mods\...` in
+portable mode). The default title id is the
 European version's, `00040000000D9000`; pass yours as a second argument if it's different.
 
 ## Build it yourself
@@ -140,8 +163,13 @@ setting), **A** picks, **B** closes. The game ignores the controller while it's 
   until a battle starts, so they never write into the field's memory. They're for the EU game with
   its 1.1 update; on other versions the tab only lists cheats from your own Citra cheat file.
 - **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
-  21:9), widescreen 3D, filter (Smooth, Sharp, Pixels), bottom screen on/off, both screens, FPS
-  counter. Saved for this game.
+  21:9), widescreen 3D, filter, brightness, bottom screen on/off, both screens, FPS counter. Saved
+  for this game.
+  - **Filter**: *Smooth* is the plain picture. *Sharp* sharpens edges and the game's textures
+    (which are made of the 3DS's few pixels, so they look soft even at high resolution) without
+    adding halos. *Pixels* shows each of the 3DS's own pixels as a square.
+  - **Brightness**: *Normal* is the game as it was made; +1 to +6 lift the dark and middle tones
+    (black stays black, white stays white), -1 and -2 darken. Also in the Esc menu's settings.
 - **Test spots**: jump straight to any of the five giant battles, or warp to 16 areas (8 in the
   real world, 8 dream worlds) to check how the screens look there. They use the game's own
   functions, the ones its story scripts and doors call. Every jump first saves the moment before
@@ -163,7 +191,14 @@ Cheats and test spots can break a save. Use them on a spare save file.
 - Giant battles as one 16:9 picture (`crates/zakuro-gpu/src/widescreen.rs`): the game draws both
   screens with one camera, so each half's projection is widened out to the middle and the sides.
 - Motion sensors that know when the 3DS is held like a book (`services/hid.rs`).
-- The Sharp and Pixels filters also work when the picture is drawn finer than the window.
+- The Sharp and Pixels filters also work when the picture is drawn finer than the window. Sharp
+  sharpens at the size of one of the console's pixels, so it shows at any resolution.
+- A brightness setting (a gamma curve in the present shaders, `brightness` in the settings).
+- Portable mode (`crates/zakuro/src/portable.rs`): a `portable` folder next to the program gets
+  everything, by pointing `APPDATA`, `LOCALAPPDATA` and `TEMP` (the `XDG_*` folders and `TMPDIR`
+  on Linux) at it when Zakuro starts, so Zakuro, 3dsrecomp and the compilers all follow.
+- `ZAKURO_SHOT=<file.bmp>` (with `ZAKURO_SHOT_AT=<n>`, `ZAKURO_SHOT_EVERY=<n>`): saves the
+  picture as shown in the window, filters and all (Vulkan).
 - A layout that draws a piece of the bottom screen over the top one (Vulkan), and for the
   original giant battle view both screens sideways with a blurred backdrop filling the sides.
 - The controller menu (`crates/zakuro/src/pad_panel.rs`): cheats (battle ones held back outside

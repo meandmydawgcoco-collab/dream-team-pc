@@ -498,21 +498,33 @@ index 3dba1ab..ffef6e7 100644
 +    }
  }
 diff --git a/crates/zakuro-gpu/shaders/present.frag b/crates/zakuro-gpu/shaders/present.frag
-index 9853395..abc3b1a 100644
+index 9853395..f026183 100644
 --- a/crates/zakuro-gpu/shaders/present.frag
 +++ b/crates/zakuro-gpu/shaders/present.frag
-@@ -11,7 +11,7 @@ layout(set = 0, binding = 1) uniform sampler2D right_eye;
+@@ -5,13 +5,16 @@
+ layout(location = 0) in vec2 uv;
+ layout(location = 0) out vec4 colour;
+ layout(set = 0, binding = 0) uniform sampler2D screen;
++// how much the sharp filter pulls an edge's two sides apart
++#define SHARPNESS 1.5
+ #ifdef STEREO
+ layout(set = 0, binding = 1) uniform sampler2D right_eye;
+ #endif
  // where the screen lies in the image, its corner and size as texture coords,
  // then the corners inset by half a texel, which samples stay inside so filtering takes nothing from around it
  // the whole image when it holds just the screen
 -// then how a screen drawn bigger than its pixels gets filtered, 0 smooth, 1 pixels, 2 sharp
-+// then how a screen gets filtered, 0 smooth, 1 pixels, 2 sharp, plus 16 times the res it was drawn at
++// then how a screen gets filtered, 0 smooth, 1 pixels, 2 sharp (3 the backdrop), plus 16 times the res it was drawn at,
++// plus 65536 times the brightness steps
  layout(push_constant) uniform Crop {
      layout(offset = 16) vec4 area;
      vec4 bounds;
-@@ -28,18 +28,31 @@ layout(push_constant) uniform Crop {
+@@ -26,41 +29,103 @@ layout(push_constant) uniform Crop {
+ #endif
+ } crop;
  
- // a screen drawn bigger than the window shows it gets averaged over every texel a window pixel covers,
+-// a screen drawn bigger than the window shows it gets averaged over every texel a window pixel covers,
++// a screen drawn bigger than the window shows gets averaged over every texel a window pixel covers,
  // smoothing its edges like drawing at a higher res should
 -// one drawn smaller gets filtered as asked
 +// one drawn smaller gets filtered as asked, and pixels always shows the console's
@@ -522,7 +534,7 @@ index 9853395..abc3b1a 100644
      vec2 size = vec2(textureSize(image, 0));
 +    // how the filter's asked for, and how many pixels were drawn for each of the console's, across and down
 +    int mode = crop.mode & 15;
-+    int scale = max(crop.mode >> 4, 1);
++    int scale = max((crop.mode >> 4) & 255, 1);
      vec2 covered = fwidth(at) * size;
 +    if (mode == 1 && scale > 1 || mode == 1 && max(covered.x, covered.y) <= 1.001) {
 +        // a square for each of the console's own pixels, however many were drawn for it, their average
@@ -537,139 +549,207 @@ index 9853395..abc3b1a 100644
 +        }
 +        return sum / float(steps * steps);
 +    }
++    vec3 base;
      if (max(covered.x, covered.y) <= 1.001) {
-         vec2 texel = at * size;
+-        vec2 texel = at * size;
 -        if (crop.mode == 1) {
 -            // the nearest texel, its middle sampled
 -            at = (floor(texel) + 0.5) / size;
 -        } else if (crop.mode == 2) {
-+        if (mode == 2) {
-             // bilinear between texel centers, its blend squeezed into the one window pixel each texel's edge falls in, at any scale
+-            // bilinear between texel centers, its blend squeezed into the one window pixel each texel's edge falls in, at any scale
++        if (mode == 2 && scale == 1) {
++            // the console's own pixels made bigger: bilinear between texel centers, its blend squeezed into the
++            // one window pixel each texel's edge falls in, at any scale
++            vec2 texel = at * size;
              vec2 scale = 1.0 / max(covered, vec2(1e-6));
              vec2 centred = texel - 0.5;
-@@ -57,10 +70,41 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
-             sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw)).rgb;
-         }
-     }
--    return sum / float(taps.x * taps.y);
-+    vec3 average = sum / float(taps.x * taps.y);
-+    if (mode == 2) {
-+        // a picture drawn bigger than it's shown has no pixels to keep apart, so its edges get sharpened
-+        vec2 apart = covered / size;
-+        vec3 around = vec3(0.0);
-+        for (int i = 0; i < 4; i++) {
-+            vec2 way = i < 2 ? vec2(i * 2 - 1, 0.0) : vec2(0.0, i * 2 - 5);
-+            vec2 spot = at + way * apart;
-+            around += texture(image, clamp(spot, bounds.xy, bounds.zw)).rgb;
+             vec2 blend = clamp((fract(centred) - 0.5) * scale + 0.5, 0.0, 1.0);
+-            at = (floor(centred) + 0.5 + blend) / size;
++            vec2 spot = (floor(centred) + 0.5 + blend) / size;
++            return texture(image, clamp(spot, bounds.xy, bounds.zw)).rgb;
 +        }
-+        return clamp(average + (average - around / 4.0) * 0.8, 0.0, 1.0);
++        base = texture(image, clamp(at, bounds.xy, bounds.zw)).rgb;
++    } else {
++        // each sample is bilinear, so it already averages its four texels
++        ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
++        vec3 sum = vec3(0.0);
++        for (int y = 0; y < taps.y; y++) {
++            for (int x = 0; x < taps.x; x++) {
++                vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
++                sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw)).rgb;
++            }
+         }
+-        return texture(image, clamp(at, bounds.xy, bounds.zw)).rgb;
++        base = sum / float(taps.x * taps.y);
+     }
+-    // each sample is bilinear, so it already averages its four texels
+-    ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
++    if (mode == 2) {
++        // drawn at a higher res, the game's own textures are still the console's few pixels blended smoothly across
++        // several of the drawn ones, so the edges get sharpened at that size: half a console pixel around, or a window
++        // pixel when that's more. the result stays between the darkest and lightest around it, so no halos
++        vec2 apart = max(vec2(float(scale) * 0.5), covered) / size;
++        vec3 around = vec3(0.0);
++        vec3 low = base;
++        vec3 high = base;
++        for (int i = 0; i < 8; i++) {
++            vec2 way = i < 4 ? vec2(i == 0 ? 1.0 : i == 1 ? -1.0 : 0.0, i == 2 ? 1.0 : i == 3 ? -1.0 : 0.0)
++                             : vec2(i == 4 || i == 6 ? 0.7071 : -0.7071, i < 6 ? 0.7071 : -0.7071);
++            vec3 spot = texture(image, clamp(at + way * apart, bounds.xy, bounds.zw)).rgb;
++            around += spot;
++            low = min(low, spot);
++            high = max(high, spot);
++        }
++        return clamp(base + (base - around / 8.0) * SHARPNESS, low, high);
 +    }
-+    return average;
++    return base;
++}
++
++// how bright the picture shows, -128 to 127 steps in the mode's third byte, 0 as the game made it.
++// each step up lifts the darker and middle tones, black stays black and white stays white
++vec3 brightened(vec3 colour) {
++    int steps = (crop.mode << 8) >> 24;
++    return steps == 0 ? colour : pow(max(colour, vec3(0.0)), vec3(pow(0.87, float(steps))));
 +}
 +
 +// a backdrop for the space around the screens (mode 3): the screen blurred a lot and darkened
 +vec3 backdrop(sampler2D image, vec4 area, vec4 bounds) {
 +    vec2 at = area.xy + uv * area.zw;
 +    vec2 step = area.zw * 0.035;
-+    vec3 sum = vec3(0.0);
+     vec3 sum = vec3(0.0);
+-    for (int y = 0; y < taps.y; y++) {
+-        for (int x = 0; x < taps.x; x++) {
+-            vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
+-            sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw)).rgb;
 +    for (int y = -3; y <= 3; y++) {
 +        for (int x = -3; x <= 3; x++) {
 +            sum += texture(image, clamp(at + vec2(x, y) * step, bounds.xy, bounds.zw)).rgb;
-+        }
-+    }
+         }
+     }
+-    return sum / float(taps.x * taps.y);
 +    return sum / 49.0 * 0.4;
  }
  
  void main() {
 +#ifndef STEREO
-+    if (crop.mode == 3) {
-+        colour = vec4(backdrop(screen, crop.area, crop.bounds), 1.0);
++    if ((crop.mode & 15) == 3) {
++        colour = vec4(brightened(backdrop(screen, crop.area, crop.bounds)), 1.0);
 +        return;
 +    }
 +#endif
  #ifdef STEREO
      vec3 left = shown(screen, crop.area, crop.bounds);
      vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
+@@ -73,12 +138,12 @@ void main() {
+         // Dubois' red and cyan projection, least squares over what the glasses let thru, less ghosting than the plain split
+         vec3 red = vec3(dot(left, vec3(0.437, 0.449, 0.164)), dot(left, vec3(-0.062, -0.062, -0.024)), dot(left, vec3(-0.048, -0.050, -0.017)));
+         vec3 cyan = vec3(dot(right, vec3(-0.011, -0.032, -0.007)), dot(right, vec3(0.377, 0.761, 0.009)), dot(right, vec3(-0.026, -0.093, 1.234)));
+-        colour = vec4(clamp(red + cyan, 0.0, 1.0), 1.0);
++        colour = vec4(brightened(clamp(red + cyan, 0.0, 1.0)), 1.0);
+     } else {
+         // window rows from the top, even ones the left eye's
+-        colour = vec4((int(gl_FragCoord.y) & 1) == 0 ? left : right, 1.0);
++        colour = vec4(brightened((int(gl_FragCoord.y) & 1) == 0 ? left : right), 1.0);
+     }
+ #else
+-    colour = vec4(shown(screen, crop.area, crop.bounds), 1.0);
++    colour = vec4(brightened(shown(screen, crop.area, crop.bounds)), 1.0);
+ #endif
+ }
 diff --git a/crates/zakuro-gpu/shaders/present.frag.spv b/crates/zakuro-gpu/shaders/present.frag.spv
-index 8bcc79ca182343873a025930528d8c31990fa983..d35317b0bb7b9c095184a988273aa2f84c6c3967 100644
+index 8bcc79ca182343873a025930528d8c31990fa983..16dbfabde955497de8913cd2b915127f9b31391c 100644
 GIT binary patch
-literal 10600
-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
+literal 12592
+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
 
 literal 5096
 zcmZ9PiFcf36^FkxY3UN$lv1#ukhDO7E;gkLSfMFU!V*Xe*a|9fGBa&MlbM)FLW^4$
@@ -713,89 +793,102 @@ zhMf7n3G=<9+P+zBWz;*2?p=&}KS!5~divzdkMDr*G1l`7bk`Ga={58{Ape$ri7g*7
 yucw$!Wc2X{y8I1kUB5y%Pd?tsuhHc<@T%OqH-TKhJ174ZurK|7bG7|H(Ek9kgUYS|
 
 diff --git a/crates/zakuro-gpu/shaders/present_stereo.frag.spv b/crates/zakuro-gpu/shaders/present_stereo.frag.spv
-index 1d0766a812f36a2b88dd2101671167c39d4d2b5d..7314e84e824dba3ac702d10cd82d0695519952ff 100644
+index 1d0766a812f36a2b88dd2101671167c39d4d2b5d..3a5a3776ce2d454cd756150921d354622d98c497 100644
 GIT binary patch
-literal 10960
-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
+literal 12916
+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
 
 literal 7360
 zcmZ9P37pkc703U>FeCepiYUym2+ATLt0D}bjwJ=AiCH-gGY^;?=Fz+v5X%A-Gf~>i
@@ -856,16 +949,24 @@ zSkHaft|#u&{n$H@{9XDESUzGNNHMd~QO9?&<u6a`dJx-j@^MeThb<rfKK(wnT!=mA
 Qo<4+Fmww+|vHu2o8Qg@oOaK4?
 
 diff --git a/crates/zakuro-gpu/src/backend/gl.rs b/crates/zakuro-gpu/src/backend/gl.rs
-index 57b6c42..8a342d4 100644
+index 57b6c42..6bae9c4 100644
 --- a/crates/zakuro-gpu/src/backend/gl.rs
 +++ b/crates/zakuro-gpu/src/backend/gl.rs
-@@ -35,13 +35,25 @@ uniform sampler2D screen;
+@@ -30,40 +30,75 @@ const SAMPLE: &str = r#"#version 330 core
+ in vec2 uv;
+ out vec4 color;
+ uniform sampler2D screen;
+-// how a screen drawn bigger than its pixels is filtered: 0 smooth, 1
+-// pixels, 2 sharp, as in the Vulkan presenter's shader.
++// how a screen is filtered: 0 smooth, 1 pixels, 2 sharp, plus 65536 times
++// the brightness steps, as in the Vulkan presenter's shader.
  uniform int mode;
  vec3 shown(sampler2D image) {
      vec2 size = vec2(textureSize(image, 0));
++    int kind = mode & 15;
 +    int scale = max(int(round(size.y / 240.0)), 1);
      vec2 covered = fwidth(uv) * size;
-+    if (mode == 1 && scale > 1 || mode == 1 && max(covered.x, covered.y) <= 1.001) {
++    if (kind == 1 && scale > 1 || kind == 1 && max(covered.x, covered.y) <= 1.001) {
 +        // a square for each of the console's own pixels, however many were drawn for it, their average
 +        vec2 corner = floor(uv * size / float(scale)) * float(scale);
 +        int steps = min(scale, 4);
@@ -878,39 +979,95 @@ index 57b6c42..8a342d4 100644
 +        }
 +        return sum / float(steps * steps);
 +    }
++    vec3 base;
      if (max(covered.x, covered.y) <= 1.001) {
-         vec2 texel = uv * size;
-         vec2 at = uv;
+-        vec2 texel = uv * size;
+-        vec2 at = uv;
 -        if (mode == 1) {
 -            at = (floor(texel) + 0.5) / size;
 -        } else if (mode == 2) {
-+        if (mode == 2) {
++        if (kind == 2 && scale == 1) {
++            vec2 texel = uv * size;
              vec2 scale = 1.0 / max(covered, vec2(1e-6));
              vec2 centred = texel - 0.5;
              vec2 blend = clamp((fract(centred) - 0.5) * scale + 0.5, 0.0, 1.0);
-@@ -57,7 +69,19 @@ vec3 shown(sampler2D image) {
-             sum += texture(image, uv + offset).rgb;
+-            at = (floor(centred) + 0.5 + blend) / size;
++            return texture(image, (floor(centred) + 0.5 + blend) / size).rgb;
          }
+-        return texture(image, at).rgb;
++        base = texture(image, uv).rgb;
++    } else {
++        ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
++        vec3 sum = vec3(0.0);
++        for (int y = 0; y < taps.y; y++) {
++            for (int x = 0; x < taps.x; x++) {
++                vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
++                sum += texture(image, uv + offset).rgb;
++            }
++        }
++        base = sum / float(taps.x * taps.y);
+     }
+-    ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
+-    vec3 sum = vec3(0.0);
+-    for (int y = 0; y < taps.y; y++) {
+-        for (int x = 0; x < taps.x; x++) {
+-            vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
+-            sum += texture(image, uv + offset).rgb;
++    if (kind == 2) {
++        // edges sharpened at half a console pixel's size, kept between the darkest and lightest around, like the Vulkan presenter does
++        vec2 apart = max(vec2(float(scale) * 0.5), covered) / size;
++        vec3 around = vec3(0.0);
++        vec3 low = base;
++        vec3 high = base;
++        for (int i = 0; i < 8; i++) {
++            vec2 way = i < 4 ? vec2(i == 0 ? 1.0 : i == 1 ? -1.0 : 0.0, i == 2 ? 1.0 : i == 3 ? -1.0 : 0.0)
++                             : vec2(i == 4 || i == 6 ? 0.7071 : -0.7071, i < 6 ? 0.7071 : -0.7071);
++            vec3 spot = texture(image, uv + way * apart).rgb;
++            around += spot;
++            low = min(low, spot);
++            high = max(high, spot);
+         }
++        return clamp(base + (base - around / 8.0) * 1.5, low, high);
      }
 -    return sum / float(taps.x * taps.y);
-+    vec3 average = sum / float(taps.x * taps.y);
-+    if (mode == 2) {
-+        // a picture drawn bigger than it's shown has no pixels to keep apart, so its edges get sharpened
-+        vec2 apart = covered / size;
-+        vec3 around = vec3(0.0);
-+        for (int i = 0; i < 4; i++) {
-+            vec2 way = i < 2 ? vec2(i * 2 - 1, 0.0) : vec2(0.0, i * 2 - 5);
-+            vec2 spot = uv + way * apart;
-+            around += texture(image, spot).rgb;
-+        }
-+        return clamp(average + (average - around / 4.0) * 0.8, 0.0, 1.0);
-+    }
-+    return average;
++    return base;
++}
++vec3 brightened(vec3 colour) {
++    int steps = (mode << 8) >> 24;
++    return steps == 0 ? colour : pow(max(colour, vec3(0.0)), vec3(pow(0.87, float(steps))));
  }
  "#;
  
+ const SCREEN_MAIN: &str = r#"
+ void main() {
+-    color = vec4(shown(screen), 1.0);
++    color = vec4(brightened(shown(screen)), 1.0);
+ }
+ "#;
+ 
+@@ -86,9 +121,9 @@ void main() {
+     if (stereo == 1) {
+         vec3 red = vec3(dot(left, vec3(0.437, 0.449, 0.164)), dot(left, vec3(-0.062, -0.062, -0.024)), dot(left, vec3(-0.048, -0.050, -0.017)));
+         vec3 cyan = vec3(dot(right, vec3(-0.011, -0.032, -0.007)), dot(right, vec3(0.377, 0.761, 0.009)), dot(right, vec3(-0.026, -0.093, 1.234)));
+-        color = vec4(clamp(red + cyan, 0.0, 1.0), 1.0);
++        color = vec4(brightened(clamp(red + cyan, 0.0, 1.0)), 1.0);
+     } else {
+-        color = vec4((int(height - gl_FragCoord.y) & 1) == 0 ? left : right, 1.0);
++        color = vec4(brightened((int(height - gl_FragCoord.y) & 1) == 0 ? left : right), 1.0);
+     }
+ }
+ "#;
+@@ -259,7 +294,7 @@ impl GlPresenter {
+                 gl.uniform_1_i32(Some(&location), 0);
+             }
+             if let Some(location) = gl.get_uniform_location(program, "mode") {
+-                gl.uniform_1_i32(Some(&location), self.filter.mode());
++                gl.uniform_1_i32(Some(&location), self.filter.mode() | super::brightness_bits());
+             }
+             if let Some(location) = gl.get_uniform_location(program, "orientation") {
+                 gl.uniform_1_i32(Some(&location), self.orientation.clockwise_angle());
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
-index b60cb43..a8db478 100644
+index b60cb43..57f76eb 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
 +++ b/crates/zakuro-gpu/src/backend/mod.rs
 @@ -31,6 +31,8 @@ pub struct GpuScreen {
@@ -922,7 +1079,7 @@ index b60cb43..a8db478 100644
  }
  
  /// what's drawn over the screens, a UI, as textured triangles in window pixels
-@@ -98,6 +100,60 @@ pub enum ScreenLayout {
+@@ -98,6 +100,73 @@ pub enum ScreenLayout {
      BottomOnly,
      /// the top screen big, the bottom one small at its lower right
      LargeTop,
@@ -960,6 +1117,19 @@ index b60cb43..a8db478 100644
 +    BACKDROP.load(std::sync::atomic::Ordering::Relaxed)
 +}
 +
++static BRIGHTNESS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
++
++/// how bright the screens show, in steps from the game's own (0), each one up lifts the dark and middle tones a bit more,
++/// black and white stay as they are. -8 to 8
++pub fn set_brightness(steps: i32) {
++    BRIGHTNESS.store(steps.clamp(-8, 8), std::sync::atomic::Ordering::Relaxed);
++}
++
++/// the brightness as the present shaders take it, in the third byte of their mode
++pub(crate) fn brightness_bits() -> i32 {
++    (BRIGHTNESS.load(std::sync::atomic::Ordering::Relaxed) & 255) << 16
++}
++
 +/// where the backdrops go: the leftmost screen's stretched to the window's left edge, the rightmost one's to its right,
 +/// each the window's full height
 +pub fn backdrops(places: &[(Viewport, Shown)], window_width: f32, window_height: f32) -> Vec<(Viewport, Shown)> {
@@ -983,7 +1153,7 @@ index b60cb43..a8db478 100644
  }
  
  /// the orientation of both screens, north is up
-@@ -160,8 +216,9 @@ impl ScreenLayout {
+@@ -160,8 +229,9 @@ impl ScreenLayout {
          match self {
              ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
              ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
@@ -994,7 +1164,7 @@ index b60cb43..a8db478 100644
              ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
          }
      }
-@@ -171,6 +228,9 @@ impl ScreenLayout {
+@@ -171,6 +241,9 @@ impl ScreenLayout {
  /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
  pub const TOP_WIDTH: f32 = 400.0;
  
@@ -1004,7 +1174,7 @@ index b60cb43..a8db478 100644
  /// the bottom screen's size next to the big top one, half the console's
  const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
  
-@@ -190,11 +250,12 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -190,11 +263,12 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
          scale = scale.floor();
      }
  
@@ -1019,7 +1189,7 @@ index b60cb43..a8db478 100644
      });
      let bottom = match arrangement {
          // the bottom screen is narrower, so it's centered under the top one
-@@ -223,6 +284,22 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -223,6 +297,22 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
              })
          }
          ScreenLayout::TopOnly => None,
@@ -1042,7 +1212,7 @@ index b60cb43..a8db478 100644
          ScreenLayout::BottomOnly => Some(Viewport {
              x: 0.0,
              y: 0.0,
-@@ -252,10 +329,11 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -252,10 +342,11 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
          offset_x = offset_x.floor();
          offset_y = offset_y.floor();
      }
@@ -1058,7 +1228,7 @@ index b60cb43..a8db478 100644
      };
      (top.map(offset), bottom.map(offset))
  }
-@@ -382,6 +460,16 @@ mod tests {
+@@ -382,6 +473,16 @@ mod tests {
          (viewport.x, viewport.y, viewport.width, viewport.height)
      }
  
@@ -1076,10 +1246,214 @@ index b60cb43..a8db478 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
-index 2fac461..e97a70d 100644
+index 2fac461..a6421fb 100644
 --- a/crates/zakuro-gpu/src/backend/vulkan.rs
 +++ b/crates/zakuro-gpu/src/backend/vulkan.rs
-@@ -754,17 +754,37 @@ impl VulkanPresenter {
+@@ -130,6 +130,62 @@ pub struct VulkanPresenter {
+     stereo: Stereo,
+     /// set when the swapchain no longer matches the window
+     stale: bool,
++    /// the swapchain's images, the ones image_views look at
++    images: Vec<vk::Image>,
++    /// a test tool: ZAKURO_SHOT=<file.bmp> saves the picture as shown in the window, filters and all, after
++    /// ZAKURO_SHOT_AT presents (600), and every ZAKURO_SHOT_EVERY presents after when that's set, numbered then
++    shot: Option<Shot>,
++    /// how many pictures have been presented
++    presents: u64,
++}
++
++/// what ZAKURO_SHOT asks for
++struct Shot {
++    path: std::path::PathBuf,
++    at: u64,
++    every: Option<u64>,
++}
++
++impl Shot {
++    fn from_env() -> Option<Shot> {
++        let path = std::path::PathBuf::from(std::env::var_os("ZAKURO_SHOT")?);
++        let number = |name: &str| std::env::var(name).ok().and_then(|value| value.parse::<u64>().ok());
++        Some(Shot { path, at: number("ZAKURO_SHOT_AT").unwrap_or(600), every: number("ZAKURO_SHOT_EVERY").filter(|&every| every > 0) })
++    }
++
++    /// the file for the picture after presents, none when it's not one to save
++    fn due(&self, presents: u64) -> Option<std::path::PathBuf> {
++        match self.every {
++            _ if presents == self.at => Some(self.numbered(presents)),
++            Some(every) if presents > self.at && (presents - self.at) % every == 0 => Some(self.numbered(presents)),
++            _ => None,
++        }
++    }
++
++    fn numbered(&self, presents: u64) -> std::path::PathBuf {
++        if self.every.is_none() {
++            return self.path.clone();
++        }
++        let stem = self.path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
++        self.path.with_file_name(format!("{stem}-{presents:06}.bmp"))
++    }
++}
++
++/// writes BGRA pixels, rows from the top, as a 32 bit BMP
++fn write_bmp(path: &std::path::Path, width: u32, height: u32, bgra: &[u8]) -> std::io::Result<()> {
++    let size = width as usize * height as usize * 4;
++    let mut out = Vec::with_capacity(54 + size);
++    out.extend_from_slice(b"BM");
++    for value in [(54 + size) as u32, 0, 54, 40, width, (height as i32).wrapping_neg() as u32] {
++        out.extend_from_slice(&value.to_le_bytes());
++    }
++    out.extend_from_slice(&1u16.to_le_bytes());
++    out.extend_from_slice(&32u16.to_le_bytes());
++    for value in [0u32, size as u32, 2835, 2835, 0, 0] {
++        out.extend_from_slice(&value.to_le_bytes());
++    }
++    out.extend_from_slice(&bgra[..size]);
++    std::fs::write(path, out)
+ }
+ 
+ impl VulkanPresenter {
+@@ -408,6 +464,9 @@ impl VulkanPresenter {
+             integer: false,
+             stereo: Stereo::default(),
+             stale: false,
++            images: Vec::new(),
++            shot: Shot::from_env(),
++            presents: 0,
+         };
+ 
+         presenter.build_swapchain()?;
+@@ -477,6 +536,13 @@ impl VulkanPresenter {
+             log::info!("presenting in {} mode, of {}", name(present_mode), all.join(", "));
+         }
+ 
++        // copied from too only for ZAKURO_SHOT
++        let copyable = self.shot.is_some() && capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
++        let usage = if copyable { vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
++        if self.shot.is_some() && !copyable {
++            log::warn!("ZAKURO_SHOT: this swapchain's pictures can't be copied, no shot");
++            self.shot = None;
++        }
+         let old = self.swapchain;
+         let info = vk::SwapchainCreateInfoKHR::default()
+             .surface(self.surface)
+@@ -485,7 +551,7 @@ impl VulkanPresenter {
+             .image_color_space(self.surface_format.color_space)
+             .image_extent(extent)
+             .image_array_layers(1)
+-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++            .image_usage(usage)
+             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+             .pre_transform(capabilities.current_transform)
+             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+@@ -506,6 +572,7 @@ impl VulkanPresenter {
+ 
+         let images = unsafe { self.swapchain_device.get_swapchain_images(swapchain) }
+             .map_err(vk_fail("getting swapchain images"))?;
++        self.images = images.clone();
+ 
+         for image in images {
+             let view = unsafe {
+@@ -547,6 +614,99 @@ impl VulkanPresenter {
+         Ok(())
+     }
+ 
++    /// records copying a swapchain image, drawn and ready to show, into a buffer the CPU reads, for ZAKURO_SHOT
++    fn record_shot(&self, image: vk::Image) -> Result<(vk::CommandBuffer, vk::Buffer, vk::DeviceMemory), PresentError> {
++        let device = &self.device;
++        let size = self.extent.width as u64 * self.extent.height as u64 * 4;
++        unsafe {
++            let buffer = device
++                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
++                .map_err(vk_fail("creating a shot buffer"))?;
++            let requirements = device.get_buffer_memory_requirements(buffer);
++            let kind = find_memory_type(
++                &self.memory_properties,
++                requirements.memory_type_bits,
++                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
++            )
++            .ok_or_else(|| fail("no host-visible memory for a shot"))?;
++            let memory = device
++                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind), None)
++                .map_err(vk_fail("allocating a shot's memory"))?;
++            device.bind_buffer_memory(buffer, memory, 0).map_err(vk_fail("binding a shot's memory"))?;
++            let command_buffer = device
++                .allocate_command_buffers(
++                    &vk::CommandBufferAllocateInfo::default().command_pool(self.command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
++                )
++                .map_err(vk_fail("allocating a shot's command buffer"))?[0];
++            device
++                .begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
++                .map_err(vk_fail("beginning a shot"))?;
++            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
++            let barrier = |from, to, src, dst| {
++                vk::ImageMemoryBarrier::default()
++                    .old_layout(from)
++                    .new_layout(to)
++                    .src_access_mask(src)
++                    .dst_access_mask(dst)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)
++            };
++            device.cmd_pipeline_barrier(
++                command_buffer,
++                vk::PipelineStageFlags::ALL_COMMANDS,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[barrier(vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_READ)],
++            );
++            let region = vk::BufferImageCopy::default()
++                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
++                .image_extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 });
++            device.cmd_copy_image_to_buffer(command_buffer, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[region]);
++            device.cmd_pipeline_barrier(
++                command_buffer,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[barrier(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty())],
++            );
++            device.end_command_buffer(command_buffer).map_err(vk_fail("ending a shot"))?;
++            Ok((command_buffer, buffer, memory))
++        }
++    }
++
++    /// waits for a shot's copy, then saves it and lets go of what it took
++    fn save_shot(&self, command_buffer: vk::CommandBuffer, buffer: vk::Buffer, memory: vk::DeviceMemory, path: &std::path::Path) {
++        let device = &self.device;
++        let (width, height) = (self.extent.width, self.extent.height);
++        unsafe {
++            let _ = device.device_wait_idle();
++            match device.map_memory(memory, 0, width as u64 * height as u64 * 4, vk::MemoryMapFlags::empty()) {
++                Ok(mapped) => {
++                    let mut pixels = std::slice::from_raw_parts(mapped as *const u8, width as usize * height as usize * 4).to_vec();
++                    device.unmap_memory(memory);
++                    // BMP keeps blue first, an RGBA swapchain's red and blue swap
++                    if matches!(self.surface_format.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB) {
++                        pixels.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
++                    }
++                    match write_bmp(path, width, height, &pixels) {
++                        Ok(()) => log::info!("ZAKURO_SHOT: saved {} ({width}x{height}, filter {:?})", path.display(), self.filter),
++                        Err(error) => log::warn!("ZAKURO_SHOT: could not save {}, {error}", path.display()),
++                    }
++                }
++                Err(error) => log::warn!("ZAKURO_SHOT: could not read the picture, {error}"),
++            }
++            device.free_command_buffers(self.command_pool, &[command_buffer]);
++            device.destroy_buffer(buffer, None);
++            device.free_memory(memory, None);
++        }
++    }
++
+     fn destroy_swapchain_resources(&mut self) {
+         unsafe {
+             for framebuffer in self.framebuffers.drain(..) {
+@@ -754,17 +914,37 @@ impl VulkanPresenter {
                  vk::SubpassContents::INLINE,
              );
              // each screen's set and place in its image
@@ -1125,7 +1499,7 @@ index 2fac461..e97a70d 100644
                  let index = match shown {
                      Shown::Top | Shown::Both => 0,
                      Shown::Bottom => 1,
-@@ -772,7 +792,12 @@ impl VulkanPresenter {
+@@ -772,7 +952,12 @@ impl VulkanPresenter {
                  };
                  let Some((descriptor, area)) = crop(index) else { continue };
                  let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
@@ -1134,13 +1508,55 @@ index 2fac461..e97a70d 100644
 +                    Source::Gpu(gpu) => gpu.scale,
 +                    _ => self.screens[index].height / 240,
 +                };
-+                let mode = if blurred { 3 } else { self.filter.mode() | (scale as i32) << 4 };
++                let mode = if blurred { 3 } else { self.filter.mode() | (scale as i32 & 255) << 4 } | super::brightness_bits();
 +                constants.extend_from_slice(&mode.to_le_bytes());
                  let (pipeline, layout, set) = if shown == Shown::Both {
                      // then how the eyes show, and the right eye's place
                      let Some((_, right)) = crop(2) else { continue };
+@@ -902,16 +1087,28 @@ impl Presenter for VulkanPresenter {
+         let signal = [self.render_finished[frame]];
+         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+         let buffers = [command_buffer];
++        self.presents += 1;
++        let shot = self.shot.as_ref().and_then(|shot| shot.due(self.presents));
++        // a shot copies the picture out after it's drawn and b4 it's shown, the present waiting on the copy
++        let copy = match &shot {
++            Some(_) => self.record_shot(self.images[image_index as usize]).map_err(|error| log::warn!("ZAKURO_SHOT: no shot, {error:?}")).ok(),
++            None => None,
++        };
+         let submit = vk::SubmitInfo::default()
+             .wait_semaphores(&wait)
+             .wait_dst_stage_mask(&stages)
+-            .command_buffers(&buffers)
+-            .signal_semaphores(&signal);
++            .command_buffers(&buffers);
++        let submit = if copy.is_some() { submit } else { submit.signal_semaphores(&signal) };
+         unsafe {
+             self.device
+-                .queue_submit(self.queue, &[submit], fence)
++                .queue_submit(self.queue, &[submit], if copy.is_some() { vk::Fence::null() } else { fence })
+                 .map_err(vk_fail("submitting"))?;
+         }
++        if let Some((copy_buffer, _, _)) = copy {
++            let copies = [copy_buffer];
++            let submit = vk::SubmitInfo::default().command_buffers(&copies).signal_semaphores(&signal);
++            unsafe { self.device.queue_submit(self.queue, &[submit], fence) }.map_err(vk_fail("submitting a shot"))?;
++        }
+ 
+         let swapchains = [self.swapchain];
+         let indices = [image_index];
+@@ -920,6 +1117,9 @@ impl Presenter for VulkanPresenter {
+             .swapchains(&swapchains)
+             .image_indices(&indices);
+         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
++        if let (Some((copy_buffer, buffer, memory)), Some(path)) = (copy, shot) {
++            self.save_shot(copy_buffer, buffer, memory, &path);
++        }
+ 
+         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
+ 
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..d0a006d 100644
+index 2b4a1e9..98c7274 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,15 +20,19 @@ pub mod shader;
@@ -1153,7 +1569,7 @@ index 2b4a1e9..d0a006d 100644
  pub use interpolation::Matches;
  use registers::*;
 -pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
-+pub use backend::{backdrop, bottom_piece, layout, place, set_backdrop, set_bottom_piece, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
++pub use backend::{backdrop, bottom_piece, layout, place, set_backdrop, set_bottom_piece, set_brightness, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
  pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
  #[cfg(feature = "vulkan")]
  pub use device::SharedDevice;
@@ -1641,7 +2057,7 @@ index d03c9ab..f7e663f 100644
  [target.'cfg(target_os = "macos")'.dependencies]
  # the Switch's Pro Controller read from its own reports, opened shared w/ the system, which puts it in a mode gilrs reads wrong
 diff --git a/crates/zakuro/src/cli.rs b/crates/zakuro/src/cli.rs
-index c1278b1..ea7c43e 100644
+index c1278b1..ac57109 100644
 --- a/crates/zakuro/src/cli.rs
 +++ b/crates/zakuro/src/cli.rs
 @@ -38,6 +38,8 @@ pub struct Options {
@@ -1653,7 +2069,7 @@ index c1278b1..ea7c43e 100644
  }
  
  const USAGE: &str = "\
-@@ -76,6 +78,10 @@ options:
+@@ -76,12 +78,20 @@ options:
    --fast-forward <n>               fast forward at most n times the console's speed
    --state-save <file>              with --headless, save the state to file after the frames
    --state-load <file>              start the game from a state saved to file
@@ -1664,7 +2080,17 @@ index c1278b1..ea7c43e 100644
    --data <dir>                     where saves live (default: the system's
                                     place for data, ~/.local/share/zakuro,
                                     ~/Library/Application Support/zakuro or
-@@ -107,6 +113,7 @@ pub fn parse() -> Result<Options, String> {
+                                    %APPDATA%\\zakuro)
+   -h, --help                       show this message
+ 
++Portable mode: make a folder named portable next to the program, and the
++settings, saves, caches, logs and recompiled games are kept in it instead of
++the system's places (Windows and Linux).
++
+ The system font cannot be generated: put a dump at sysdata/shared_font.bin, in
+ the working directory or where saves live, for titles that render text with it.
+ ";
+@@ -107,6 +117,7 @@ pub fn parse() -> Result<Options, String> {
          fast_forward: None,
          state_save: None,
          state_load: None,
@@ -1672,7 +2098,7 @@ index c1278b1..ea7c43e 100644
      };
  
      let mut args = std::env::args().skip(1);
-@@ -155,6 +162,9 @@ pub fn parse() -> Result<Options, String> {
+@@ -155,6 +166,9 @@ pub fn parse() -> Result<Options, String> {
              "--focus-pad" => options.focus_pad = true,
              "--state-save" => options.state_save = Some(args.next().ok_or("--state-save needs a file")?),
              "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
@@ -1844,7 +2270,7 @@ index 0000000..55dde36
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..2f2c115 100644
+index 301e984..ea51fc9 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -1855,11 +2281,12 @@ index 301e984..2f2c115 100644
  mod cli;
  mod gamepad;
  mod gui;
-@@ -15,13 +16,15 @@ mod pro_controller;
+@@ -15,13 +16,16 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
 +mod pad_panel;
++mod portable;
 +mod smart_layout;
  mod zig;
  
@@ -1872,10 +2299,17 @@ index 301e984..2f2c115 100644
  use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
  use winit::keyboard::{KeyCode, PhysicalKey};
  use winit::window::{Fullscreen, Window, WindowId};
-@@ -69,6 +72,70 @@ pub fn run(linked: Option<Linked>) {
- pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
-     report::init();
+@@ -67,7 +71,76 @@ pub fn run(linked: Option<Linked>) {
  
+ /// runs the emulator like run does, w/ an overlay over the game
+ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
++    // a folder named portable next to the program keeps everything in it, set up b4 anything looks for its places
++    let portable = portable::setup();
+     report::init();
++    if let Some(dir) = &portable {
++        log::info!("portable mode: settings, saves, caches and the recompiled game are kept in {}", dir.display());
++    }
++
 +    // zakuro --recompile <rom> [update]: recompiles the game w/ the update given or the one beside it, then exits
 +    // zakuro --title-id <rom>: prints the game's title id, then exits
 +    let args: Vec<String> = std::env::args().collect();
@@ -1939,11 +2373,10 @@ index 301e984..2f2c115 100644
 +            }
 +        });
 +    }
-+
+ 
      let options = match cli::parse() {
          Ok(options) => options,
-         Err(message) => {
-@@ -121,7 +188,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,7 +194,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          window: None,
          audio: None,
          mouse_down: false,
@@ -1956,7 +2389,7 @@ index 301e984..2f2c115 100644
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
          next_frame: Instant::now(),
-@@ -143,6 +215,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -143,6 +221,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          dlp_own: None,
          wireless_reboot: None,
          maximized_before_full_screen: false,
@@ -1970,7 +2403,7 @@ index 301e984..2f2c115 100644
          resize_after_full_screen: false,
      };
  
-@@ -320,12 +399,250 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -320,12 +405,250 @@ fn paint_test_pattern(config: Config) -> System {
  }
  
  fn run_headless(system: &mut System, frames: u64) {
@@ -2221,7 +2654,7 @@ index 301e984..2f2c115 100644
          if outcome != FrameOutcome::Completed {
              break;
          }
-@@ -345,6 +662,45 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -345,6 +668,45 @@ fn run_headless(system: &mut System, frames: u64) {
      }
  }
  
@@ -2267,7 +2700,7 @@ index 301e984..2f2c115 100644
  /// a game being played
  struct Running {
      system: System,
-@@ -394,6 +750,8 @@ struct App {
+@@ -394,6 +756,8 @@ struct App {
      settings: Settings,
      /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
      active: Settings,
@@ -2276,7 +2709,7 @@ index 301e984..2f2c115 100644
      linked: Option<Linked>,
      /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
      overlay: Option<Box<dyn GameOverlay>>,
-@@ -425,6 +783,14 @@ struct App {
+@@ -425,6 +789,14 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -2291,7 +2724,7 @@ index 301e984..2f2c115 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -467,6 +833,18 @@ struct App {
+@@ -467,6 +839,18 @@ struct App {
      wireless_reboot: Option<[u8; 16]>,
      /// the window was maximized when it went full screen, leaving full screen brings that back
      maximized_before_full_screen: bool,
@@ -2310,7 +2743,7 @@ index 301e984..2f2c115 100644
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -547,7 +925,7 @@ impl ApplicationHandler for App {
+@@ -547,11 +931,12 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -2319,7 +2752,12 @@ index 301e984..2f2c115 100644
                  backend.set_orientation(self.orientation.screen_orientation());
                  backend.set_top_width(self.active.top_shape.width());
                  backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
-@@ -614,6 +992,29 @@ impl ApplicationHandler for App {
+                 backend.set_stereo(self.active.stereo());
++                zakuro_gpu::set_brightness(self.active.brightness);
+                 self.gui = Some(Gui::new(&window));
+                 self.window = Some(window);
+                 self.backend = Some(backend);
+@@ -614,6 +999,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -2349,7 +2787,7 @@ index 301e984..2f2c115 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -701,9 +1102,19 @@ impl App {
+@@ -701,9 +1109,19 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -2369,7 +2807,7 @@ index 301e984..2f2c115 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +1135,10 @@ impl App {
+@@ -724,6 +1142,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -2380,7 +2818,7 @@ index 301e984..2f2c115 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1168,8 @@ impl App {
+@@ -753,6 +1175,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -2389,7 +2827,7 @@ index 301e984..2f2c115 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1227,7 @@ impl App {
+@@ -810,6 +1234,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -2397,7 +2835,7 @@ index 301e984..2f2c115 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1240,7 @@ impl App {
+@@ -822,6 +1247,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -2405,7 +2843,7 @@ index 301e984..2f2c115 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1282,10 @@ impl App {
+@@ -863,6 +1289,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -2416,7 +2854,7 @@ index 301e984..2f2c115 100644
                  _ => {}
              }
          }
-@@ -882,12 +1305,61 @@ impl App {
+@@ -882,12 +1312,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -2478,7 +2916,7 @@ index 301e984..2f2c115 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1367,17 @@ impl App {
+@@ -895,6 +1374,17 @@ impl App {
          }
      }
  
@@ -2496,7 +2934,7 @@ index 301e984..2f2c115 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1387,10 @@ impl App {
+@@ -904,7 +1394,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -2508,7 +2946,7 @@ index 301e984..2f2c115 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1401,23 @@ impl App {
+@@ -915,12 +1408,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -2533,7 +2971,7 @@ index 301e984..2f2c115 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1466,7 @@ impl App {
+@@ -969,6 +1473,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -2541,7 +2979,7 @@ index 301e984..2f2c115 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1534,12 @@ impl App {
+@@ -1036,6 +1541,12 @@ impl App {
          }
      }
  
@@ -2554,7 +2992,14 @@ index 301e984..2f2c115 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1049,8 +1553,9 @@ impl App {
+@@ -1043,14 +1554,16 @@ impl App {
+             backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
+             backend.set_stereo(self.active.stereo());
+         }
++        zakuro_gpu::set_brightness(self.active.brightness);
+         let scale = if self.options.scale.is_none() { self.active.scale.max(1) } else { self.scale };
+         if scale != self.scale || self.active.layout != self.layout || self.active.orientation != self.orientation || self.active.top_shape != self.top_shape {
+             self.scale = scale;
              self.layout = self.active.layout;
              self.orientation = self.active.orientation;
              self.top_shape = self.active.top_shape;
@@ -2565,7 +3010,7 @@ index 301e984..2f2c115 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1858,15 @@ impl App {
+@@ -1353,11 +1866,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -2584,7 +3029,7 @@ index 301e984..2f2c115 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1894,7 @@ impl App {
+@@ -1385,7 +1902,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -2593,7 +3038,7 @@ index 301e984..2f2c115 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1933,12 @@ impl App {
+@@ -1424,7 +1941,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -2607,7 +3052,7 @@ index 301e984..2f2c115 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1957,99 @@ impl App {
+@@ -1443,19 +1965,99 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -2708,7 +3153,7 @@ index 301e984..2f2c115 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2205,11 @@ impl App {
+@@ -1611,6 +2213,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -2720,7 +3165,7 @@ index 301e984..2f2c115 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2221,8 @@ impl App {
+@@ -1622,6 +2229,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -2729,7 +3174,7 @@ index 301e984..2f2c115 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2236,22 @@ impl App {
+@@ -1635,17 +2244,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -2754,7 +3199,7 @@ index 301e984..2f2c115 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2264,226 @@ impl App {
+@@ -1658,6 +2272,240 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -2807,7 +3252,8 @@ index 301e984..2f2c115 100644
 +                Row::new("Bottom screen", on(!self.bottom_off), "Off hides it in the smart layout. Same as holding the right stick."),
 +                Row::new("Both screens", on(self.inset), "Side by side in the smart layout. Same as clicking the right stick."),
 +                Row::new("Show FPS", on(self.settings.show_fps), ""),
-+                Row::new("Filter", Some(self.active.filter.name().to_owned()), "Smooth, sharper edges, or the 3DS's own pixels as squares."),
++                Row::new("Filter", Some(self.active.filter.name().to_owned()), "Smooth, Sharp (crisper edges and textures), or the 3DS's own pixels as squares."),
++                Row::new("Brightness", Some(settings::brightness_name(self.active.brightness)), "Lifts the dark and middle tones. Black and white stay as they are."),
 +            ],
 +            Tab::TestSpots => {
 +                let id = self.program_id().unwrap_or(0);
@@ -2908,6 +3354,19 @@ index 301e984..2f2c115 100644
 +                            own.filter = Some(filter);
 +                        }
 +                    }
++                    8 => {
++                        // left and right go down and up, A goes up and round to the darkest
++                        let (lowest, highest) = (*settings::BRIGHTNESS.start(), *settings::BRIGHTNESS.end());
++                        let steps = match step {
++                            0 if self.active.brightness >= highest => lowest,
++                            0 => self.active.brightness + 1,
++                            step => (self.active.brightness + step).clamp(lowest, highest),
++                        };
++                        if let Some(own) = self.own_settings() {
++                            own.brightness = Some(steps);
++                        }
++                        self.menus.toast = Some((format!("Brightness {}", settings::brightness_name(steps)), Instant::now()));
++                    }
 +                    _ => return,
 +                }
 +                self.apply_settings();
@@ -2981,7 +3440,7 @@ index 301e984..2f2c115 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2509,7 @@ impl App {
+@@ -1683,6 +2531,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -2989,7 +3448,7 @@ index 301e984..2f2c115 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2528,7 @@ impl App {
+@@ -1701,6 +2550,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -2997,7 +3456,7 @@ index 301e984..2f2c115 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2553,9 @@ impl App {
+@@ -1725,6 +2575,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -3008,11 +3467,14 @@ index 301e984..2f2c115 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..cc3ce2c 100644
+index d3478f8..5f46d15 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -730,6 +730,8 @@ impl Menus {
+@@ -728,8 +728,11 @@ impl Menus {
+                 screens(ui, &mut settings.layout);
+                 rotation(ui, &mut settings.orientation);
                  filter(ui, &mut settings.filter);
++                brightness(ui, &mut settings.brightness);
                  integer_scale(ui, &mut settings.integer_scale);
                  top_shape(ui, &mut settings.top_shape);
 +                ui.checkbox(&mut settings.widescreen_3d, "Draw the 3D wider to fill a wide top screen")
@@ -3020,7 +3482,7 @@ index d3478f8..cc3ce2c 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -823,6 +825,23 @@ impl Menus {
+@@ -823,6 +826,23 @@ impl Menus {
                  }
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
@@ -3044,12 +3506,25 @@ index d3478f8..cc3ce2c 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-@@ -1070,7 +1089,7 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -883,6 +903,7 @@ impl Menus {
+                 own(ui, &mut game.layout, &general.layout, screens);
+                 own(ui, &mut game.orientation, &general.orientation, rotation);
+                 own(ui, &mut game.filter, &general.filter, filter);
++                own(ui, &mut game.brightness, &general.brightness, brightness);
+                 own(ui, &mut game.integer_scale, &general.integer_scale, integer_scale);
+                 own(ui, &mut game.top_shape, &general.top_shape, top_shape);
+                 own(ui, &mut game.stereo, &general.stereo, stereo_3d);
+@@ -1070,7 +1091,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
              }
          })
          .response
 -        .on_hover_text("How the screens' pixels look scaled up: smooth, sharp with soft edges, or plain squares.");
-+        .on_hover_text("How the picture looks in the window: smooth, sharp with crisper edges, or the console's own pixels as plain squares.");
++        .on_hover_text("How the picture looks in the window: smooth, sharp with crisper edges and textures, or the console's own pixels as plain squares.");
++}
++
++fn brightness(ui: &mut egui::Ui, value: &mut i32) {
++    ui.add(egui::Slider::new(value, crate::settings::BRIGHTNESS).text("Brightness"))
++        .on_hover_text("0 is the game as it was made. Higher lifts the dark and middle tones, black and white stay as they are.");
  }
  
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
@@ -3507,6 +3982,52 @@ index 0000000..ceacaf7
 +        }
 +    }
 +}
+diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
+new file mode 100644
+index 0000000..299cc02
+--- /dev/null
++++ b/crates/zakuro/src/portable.rs
+@@ -0,0 +1,40 @@
++//! portable mode: a folder named `portable` next to the program gets everything Zakuro writes, settings, saves,
++//! save states, mods, logs, the shader cache, the recompiled game, downloaded tools and temp files, instead of
++//! the user's own folders (%APPDATA%, %LOCALAPPDATA% and %TEMP% on Windows, ~/.config, ~/.local/share,
++//! ~/.cache and /tmp on Linux; macOS' places aren't moved)
++//!
++//! Zakuro and 3dsrecomp find those places thru the environment, so pointing it at the folder, once and first
++//! thing, sends them all there, the compilers the recompile runs too. Without the folder nothing changes.
++//! In it things lie like they do in the user's folders: portable/zakuro, portable/3dsrecomp, portable/temp.
++
++use std::path::PathBuf;
++
++/// the name of the folder next to the program that turns portable mode on
++pub const FOLDER: &str = "portable";
++
++/// the portable folder next to the program, when there's one
++pub fn folder() -> Option<PathBuf> {
++    let exe = std::env::current_exe().ok()?;
++    let dir = exe.parent()?.join(FOLDER);
++    dir.is_dir().then_some(dir)
++}
++
++/// points the system's places for data, settings, caches and temp files at the portable folder when there's one,
++/// and says which it is. called before any thread starts, the environment is only safe to change then
++pub fn setup() -> Option<PathBuf> {
++    let dir = folder()?;
++    let temp = dir.join("temp");
++    let _ = std::fs::create_dir_all(&temp);
++    let (places, temps): (&[&str], &[&str]) = if cfg!(windows) {
++        (&["APPDATA", "LOCALAPPDATA"], &["TEMP", "TMP"])
++    } else {
++        (&["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"], &["TMPDIR"])
++    };
++    for name in places {
++        std::env::set_var(name, &dir);
++    }
++    for name in temps {
++        std::env::set_var(name, &temp);
++    }
++    Some(dir)
++}
 diff --git a/crates/zakuro/src/recompile.rs b/crates/zakuro/src/recompile.rs
 index 6d8b6b7..1e91e6e 100644
 --- a/crates/zakuro/src/recompile.rs
@@ -3579,10 +4100,38 @@ index 6d8b6b7..1e91e6e 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..52708ec 100644
+index 5f8d429..4c3ead6 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
-@@ -519,6 +519,8 @@ pub struct GameSettings {
+@@ -129,6 +129,19 @@ impl Filter {
+     }
+ }
+ 
++/// the brightness steps there are, darker than the game's own to much brighter.
++/// each lifts the dark and middle tones (a gamma curve), black stays black and white stays white
++pub const BRIGHTNESS: std::ops::RangeInclusive<i32> = -2..=6;
++
++/// a brightness step as the menus show it
++pub fn brightness_name(steps: i32) -> String {
++    match steps {
++        0 => "Normal".to_owned(),
++        steps if steps > 0 => format!("+{steps}"),
++        steps => steps.to_string(),
++    }
++}
++
+ /// the top screen's shape
+ /// a game draws into 400x240 whatever this is,
+ /// so anything but the console's own only looks right w/ a widescreen code on,
+@@ -510,6 +523,7 @@ pub struct GameSettings {
+     pub orientation: Option<Orientation>,
+     #[serde(deserialize_with = "or_default")]
+     pub filter: Option<Filter>,
++    pub brightness: Option<i32>,
+     pub integer_scale: Option<bool>,
+     #[serde(deserialize_with = "or_default")]
+     pub top_shape: Option<TopShape>,
+@@ -519,6 +533,8 @@ pub struct GameSettings {
      #[serde(deserialize_with = "or_default")]
      pub language: Option<Language>,
      pub recompiled: Option<bool>,
@@ -3591,7 +4140,16 @@ index 5f8d429..52708ec 100644
  }
  
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-@@ -583,6 +585,22 @@ pub struct Settings {
+@@ -550,6 +566,8 @@ pub struct Settings {
+     /// how the screens' pixels look scaled up
+     #[serde(deserialize_with = "or_default")]
+     pub filter: Filter,
++    /// how bright the screens show, in steps from the game's own (0), see BRIGHTNESS
++    pub brightness: i32,
+     /// only scale the screens by whole numbers, leaving a border
+     pub integer_scale: bool,
+     /// how wide the top screen shows
+@@ -583,6 +601,22 @@ pub struct Settings {
      /// what the console's mic hears
      #[serde(deserialize_with = "or_default")]
      pub microphone: MicrophoneSource,
@@ -3614,7 +4172,15 @@ index 5f8d429..52708ec 100644
      /// the name the player goes by in rooms, the console's own too
      pub nickname: String,
      /// the number that tells this console apart over local wireless, made once
-@@ -625,6 +643,15 @@ impl Default for Settings {
+@@ -608,6 +642,7 @@ impl Default for Settings {
+             layout: Screens::Stacked,
+             orientation: Orientation::North,
+             filter: Filter::Smooth,
++            brightness: 0,
+             integer_scale: false,
+             top_shape: TopShape::Console,
+             stereo: Stereo3d::Off,
+@@ -625,6 +660,15 @@ impl Default for Settings {
              camera: CameraSource::Webcam,
              camera_picture: None,
              microphone: MicrophoneSource::Nothing,
@@ -3630,7 +4196,14 @@ index 5f8d429..52708ec 100644
              nickname: String::new(),
              console_id: 0,
              room_address: String::new(),
-@@ -662,6 +689,7 @@ impl GameSettings {
+@@ -656,12 +700,14 @@ impl GameSettings {
+         settings.layout = self.layout.unwrap_or(settings.layout);
+         settings.orientation = self.orientation.unwrap_or(settings.orientation);
+         settings.filter = self.filter.unwrap_or(settings.filter);
++        settings.brightness = self.brightness.unwrap_or(settings.brightness);
+         settings.integer_scale = self.integer_scale.unwrap_or(settings.integer_scale);
+         settings.top_shape = self.top_shape.unwrap_or(settings.top_shape);
+         settings.stereo = self.stereo.unwrap_or(settings.stereo);
          settings.depth_3d = self.depth_3d.unwrap_or(settings.depth_3d);
          settings.language = self.language.unwrap_or(settings.language);
          settings.recompiled = self.recompiled.unwrap_or(settings.recompiled);

@@ -19,6 +19,11 @@ Controls: your controller works like the 3DS's buttons.
   Esc or the Home button ..... Zakuro's menu
   F11 ........................ full screen on / off
 
+Portable mode (keep everything in this folder, nothing in AppData on C:):
+  Make a new folder named "portable" next to zakuro.exe, then start
+  "Play Dream Team.exe". If you played before, it offers to move your saves,
+  settings and recompiled game into it. Remove the folder to go back.
+
 HD textures (optional, bring your own pack made for Citra or Azahar):
   powershell -ExecutionPolicy Bypass -File install-texture-pack.ps1 "C:\path\to\pack.zip"
 

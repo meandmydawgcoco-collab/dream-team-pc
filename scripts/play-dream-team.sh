@@ -22,6 +22,8 @@ fi
 # Dream Team's own settings, added once and left alone after, so changes made in Zakuro's menu stay
 title=$("$zakuro" --title-id "$game" | tail -n 1)
 config="${XDG_CONFIG_HOME:-$HOME/.config}/zakuro/settings.toml"
+# portable mode: a folder named portable next to zakuro keeps everything there, settings too
+[ -d "$(dirname "$zakuro")/portable" ] && config="$(dirname "$zakuro")/portable/zakuro/settings.toml"
 if ! grep -q "^\[per_game\.$title\]" "$config" 2>/dev/null; then
     mkdir -p "$(dirname "$config")"
     printf '\n[per_game.%s]\nresolution = 5\nlanguage = "english"\nlayout = "top_only"\ntop_shape = "wide16x9"\nsmart_layout = true\n' "$title" >> "$config"

@@ -17,6 +17,8 @@ Zakuro's own folder the first time.
 
 Where things go: the recompiled game in ~/.local/share/3dsrecomp, saves and
 mods in ~/.local/share/zakuro, settings in ~/.config/zakuro/settings.toml.
+Portable mode: make a folder named "portable" next to zakuro, and all of that
+(and the shader cache, temp files and a downloaded Zig) goes in it instead.
 
 Controls: your controller works like the 3DS's buttons.
   Right stick click .......... both screens side by side (click again to go back)

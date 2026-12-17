@@ -6,7 +6,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Zip,
     [string]$TitleId = '00040000000D9000'
 )
-$dest = Join-Path $env:APPDATA "zakuro\mods\$TitleId\textures"
+# portable mode (a folder named portable next to zakuro.exe and this script) keeps it there instead of in AppData
+$portable = Join-Path $PSScriptRoot 'portable'
+$base = if (Test-Path $portable -PathType Container) { $portable } else { $env:APPDATA }
+$dest = Join-Path $base "zakuro\mods\$TitleId\textures"
 New-Item -ItemType Directory -Force $dest | Out-Null
 Write-Output "Unpacking to $dest ..."
 & tar.exe -xf $Zip -C $dest

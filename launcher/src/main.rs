@@ -28,7 +28,17 @@ fn run() -> Result<(), String> {
     if !zakuro.exists() {
         return Err(format!("{} is missing. Keep this exe in the folder it came in.", zakuro.display()));
     }
-    let appdata = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA isn't set")?);
+    // portable mode: a folder named portable next to the exes keeps everything, Zakuro's things too (it looks for the same folder)
+    let portable = here.join("portable");
+    let portable = portable.is_dir().then_some(portable);
+    let appdata = match &portable {
+        Some(portable) => {
+            println!("Portable mode: everything is kept in {}", portable.display());
+            move_to_portable(portable);
+            portable.clone()
+        }
+        None => PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA isn't set")?),
+    };
     let ours = appdata.join("dream-team-pc");
     let _ = std::fs::create_dir_all(&ours);
 
@@ -51,7 +61,7 @@ fn run() -> Result<(), String> {
     if library.exists() && built {
         println!("Already recompiled, skipping that step.");
     } else {
-        recompile(&zakuro, &rom, update.as_deref())?;
+        recompile(&zakuro, &rom, update.as_deref(), portable.is_some())?;
         if !library.exists() {
             return Err("the recompile finished but made no library for this game. Is this file Mario & Luigi: Dream Team?".into());
         }
@@ -132,10 +142,15 @@ fn update(ours: &Path, rom: &Path) -> Option<PathBuf> {
 }
 
 /// recompiles the game (w/ its update) through Zakuro, finding or installing gcc first
-fn recompile(zakuro: &Path, rom: &Path, update: Option<&Path>) -> Result<(), String> {
+fn recompile(zakuro: &Path, rom: &Path, update: Option<&Path>, portable: bool) -> Result<(), String> {
     println!();
     println!("First time: recompiling your game into PC code. This takes about 20 minutes, once.");
-    let gcc_dir = find_gcc().or_else(install_gcc)?;
+    // portable, a missing gcc is made up for w/ Zig downloaded into the portable folder, instead of MSYS2 installed on C:
+    let (gcc_dir, zig) = match find_gcc() {
+        Ok(dir) => (dir, false),
+        Err(()) if portable => (None, ask_zig()?),
+        Err(()) => (install_gcc(())?, false),
+    };
     let mut path = std::ffi::OsString::new();
     if let Some(dir) = &gcc_dir {
         path.push(dir);
@@ -147,6 +162,9 @@ fn recompile(zakuro: &Path, rom: &Path, update: Option<&Path>) -> Result<(), Str
     command.arg("--recompile").arg(rom);
     if let Some(update) = update {
         command.arg(update);
+    }
+    if zig {
+        command.arg("--download-compiler");
     }
     let mut child = command
         .env("PATH", path)
@@ -189,6 +207,107 @@ fn find_gcc() -> Result<Option<PathBuf>, ()> {
         return Ok(Some(msys));
     }
     Err(())
+}
+
+/// in portable mode w/o gcc: may Zig, a free C compiler, be downloaded into the portable folder
+fn ask_zig() -> Result<bool, String> {
+    println!();
+    println!("Recompiling needs a free C compiler, and none is installed.");
+    print!("Download the Zig compiler into the portable folder? It's about 100 MB. [Y/n] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if answer.trim().to_lowercase().starts_with('n') {
+        return Err("a C compiler is needed to recompile. Install MSYS2 (msys2.org) and its gcc (mingw-w64-ucrt-x86_64-gcc), or run this again and let it download Zig.".into());
+    }
+    Ok(true)
+}
+
+/// portable mode the first time: offers to move what's already in the user's AppData folders into the portable folder,
+/// so saves, settings, save states, mods and the recompiled game come along and leave the C: drive
+fn move_to_portable(portable: &Path) {
+    let var = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let (Some(roaming), Some(local)) = (var("APPDATA"), var("LOCALAPPDATA")) else { return };
+    // Zakuro's saves, settings and logs, the recompiled games, this launcher's own notes, then Zakuro's shader cache and
+    // downloaded tools, and 3dsrecomp's build folders. they lie the same way in the portable folder
+    let folders: Vec<PathBuf> = [roaming.join("zakuro"), roaming.join("3dsrecomp"), roaming.join("dream-team-pc"), local.join("zakuro"), local.join("3dsrecomp")]
+        .into_iter()
+        .filter(|folder| folder.is_dir())
+        .collect();
+    // only once, into a portable folder that has nothing of its own yet
+    let fresh = ["zakuro", "3dsrecomp", "dream-team-pc"].iter().all(|name| !portable.join(name).exists());
+    if folders.is_empty() || !fresh {
+        return;
+    }
+    let size: u64 = folders.iter().map(|folder| tree_size(folder)).sum();
+    println!();
+    println!("You already have Zakuro data (saves, settings, the recompiled game, caches) in your AppData folders:");
+    for folder in &folders {
+        println!("  {}", folder.display());
+    }
+    println!("Move it into the portable folder ({} MB)? Anything else that uses Zakuro will no longer find it there.", size / (1024 * 1024));
+    print!("[y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !answer.trim().to_lowercase().starts_with('y') {
+        println!("Left where it is. The portable folder starts empty.");
+        return;
+    }
+    if zakuro_running() {
+        println!("Zakuro is open, so nothing was moved. Close it and run this again.");
+        return;
+    }
+    for folder in &folders {
+        let name = folder.file_name().unwrap_or_default();
+        let into = portable.join(name);
+        println!("Moving {} ...", folder.display());
+        match move_tree(folder, &into) {
+            Ok(()) => {}
+            Err(error) => println!("  stopped: {error}. What was moved is in {}, the rest stayed where it was.", into.display()),
+        }
+    }
+    println!("Moved.");
+}
+
+fn tree_size(folder: &Path) -> u64 {
+    std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => tree_size(&entry.path()),
+                    Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// moves every file in from into the same place under to, leaving a file that's already there alone (and the old one
+/// where it was), then removes the folders left empty. a file on another drive is copied, and only removed once copied
+fn move_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    // a whole folder on the same drive moves at once
+    if !to.exists() && std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            move_tree(&source, &target)?;
+        } else if !target.exists() && std::fs::rename(&source, &target).is_err() {
+            let copying = to.join(format!("{}.moving", entry.file_name().to_string_lossy()));
+            std::fs::copy(&source, &copying)?;
+            std::fs::rename(&copying, &target)?;
+            std::fs::remove_file(&source)?;
+        }
+    }
+    // left when something in it stayed
+    let _ = std::fs::remove_dir(from);
+    Ok(())
 }
 
 /// installs MSYS2 and its gcc with winget, after asking
