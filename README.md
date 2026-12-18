@@ -233,3 +233,7 @@ Cheats and test spots can break a save. Use them on a spare save file.
 ## License
 
 MIT, see [LICENSE](LICENSE). Use it, change it, share it; keep the credit.
+
+## Request a feature
+
+Is there something you'd like to see? [Open an issue](https://github.com/meandmydawgcoco-collab/dream-team-pc/issues/new) and describe it. Feature requests are shared across all of these game ports, and we'll try to add them to every game, not just this one.
