@@ -2270,7 +2270,7 @@ index 0000000..55dde36
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..ea51fc9 100644
+index 301e984..c3970e2 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -3199,7 +3199,7 @@ index 301e984..ea51fc9 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2272,240 @@ impl App {
+@@ -1658,6 +2272,242 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -3245,6 +3245,8 @@ index 301e984..ea51fc9 100644
 +                }))
 +                .collect(),
 +            Tab::Display => vec![
++                Row::new("Brightness", Some(settings::brightness_name(self.active.brightness)), "Lifts the dark and middle tones. Black and white stay as they are."),
++                Row::new("Filter", Some(self.active.filter.name().to_owned()), "Smooth, Sharp (crisper edges and textures), or the 3DS's own pixels as squares."),
 +                Row::new("Smart layout", on(self.active.smart_layout), "Screens follow the game: map, subtitles, battles, giant battles."),
 +                Row::new("Layout", Some(self.active.layout.name().to_owned()), "Used when the smart layout is off."),
 +                Row::new("Top screen shape", Some(self.active.top_shape.name().to_owned()), "16:9 fills a wide screen."),
@@ -3252,8 +3254,6 @@ index 301e984..ea51fc9 100644
 +                Row::new("Bottom screen", on(!self.bottom_off), "Off hides it in the smart layout. Same as holding the right stick."),
 +                Row::new("Both screens", on(self.inset), "Side by side in the smart layout. Same as clicking the right stick."),
 +                Row::new("Show FPS", on(self.settings.show_fps), ""),
-+                Row::new("Filter", Some(self.active.filter.name().to_owned()), "Smooth, Sharp (crisper edges and textures), or the 3DS's own pixels as squares."),
-+                Row::new("Brightness", Some(settings::brightness_name(self.active.brightness)), "Lifts the dark and middle tones. Black and white stay as they are."),
 +            ],
 +            Tab::TestSpots => {
 +                let id = self.program_id().unwrap_or(0);
@@ -3312,6 +3312,8 @@ index 301e984..ea51fc9 100644
 +                self.save_cheats();
 +            }
 +            Tab::Display => {
++                // Brightness and Filter are shown first, the rows after them in their old order
++                let row = match row { 0 => 8, 1 => 7, row => row - 2 };
 +                match row {
 +                    0 => {
 +                        let smart = !self.active.smart_layout;
@@ -3440,7 +3442,7 @@ index 301e984..ea51fc9 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2531,7 @@ impl App {
+@@ -1683,6 +2533,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -3448,7 +3450,7 @@ index 301e984..ea51fc9 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2550,7 @@ impl App {
+@@ -1701,6 +2552,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -3456,7 +3458,7 @@ index 301e984..ea51fc9 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2575,9 @@ impl App {
+@@ -1725,6 +2577,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
