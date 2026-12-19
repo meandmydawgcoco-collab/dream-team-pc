@@ -16,7 +16,7 @@ Zakuro's own folder the first time.
    After that the same command goes straight to playing.
 
 Where things go: the recompiled game in ~/.local/share/3dsrecomp, saves and
-mods in ~/.local/share/zakuro, settings in ~/.config/zakuro/settings.toml.
+mods in ~/.local/share/zakuro, settings in ~/.config/zakuro/dream-team-settings.toml.
 Portable mode: make a folder named "portable" next to zakuro, and all of that
 (and the shader cache, temp files and a downloaded Zig) goes in it instead.
 

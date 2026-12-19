@@ -344,11 +344,15 @@ fn install_gcc(_: ()) -> Result<Option<PathBuf>, String> {
     find_gcc().map_err(|()| "gcc still isn't there after installing.".to_string())
 }
 
-/// Dream Team's own settings, added once and left alone after, so changes made in Zakuro's menu stay
+/// Dream Team's own settings, added once and left alone after, so changes made in Zakuro's menu stay. They're in
+/// a file of Dream Team's own (other Zakuro-based ports wrote over the shared settings.toml, #2), which starts as
+/// a copy of the shared one
 fn settings(appdata: &Path, title: &str) -> Result<(), String> {
-    let settings = appdata.join("zakuro").join("settings.toml");
+    let settings = appdata.join("zakuro").join("dream-team-settings.toml");
     let section = format!("[per_game.{title}]");
-    let mut text = std::fs::read_to_string(&settings).unwrap_or_default();
+    let mut text = std::fs::read_to_string(&settings)
+        .or_else(|_| std::fs::read_to_string(appdata.join("zakuro").join("settings.toml")))
+        .unwrap_or_default();
     if text.contains(&section) {
         return Ok(());
     }
