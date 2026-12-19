@@ -1,7 +1,25 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b883996..84b67ba 100644
+index b883996..aa1c1ce 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
+@@ -3101,7 +3101,7 @@ dependencies = [
+ [[package]]
+ name = "recomp-abi"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
+ dependencies = [
+  "libloading",
+ ]
+@@ -3109,7 +3109,7 @@ dependencies = [
+ [[package]]
+ name = "recomp3ds"
+ version = "0.1.0"
+-source = "git+https://github.com/fearkov/3dsrecomp#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
++source = "git+https://github.com/meandmydawgcoco-collab/3dsrecomp?rev=62147d677290208a8bf93344d797c6a7d938247e#62147d677290208a8bf93344d797c6a7d938247e"
+ dependencies = [
+  "libc",
+  "recomp-abi",
 @@ -4666,6 +4666,7 @@ dependencies = [
   "serde",
   "sha2",
@@ -10,6 +28,19 @@ index b883996..84b67ba 100644
   "winit",
   "zakuro-common",
   "zakuro-core",
+diff --git a/Cargo.toml b/Cargo.toml
+index e4aba14..8c751d8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -54,3 +54,8 @@ lto = "thin"
+ codegen-units = 4
+ panic = "unwind"
+ debug = 1
++
++# 3dsrecomp starts the C compiler w/ no console window on Windows (no window per compiler run on a first build)
++[patch."https://github.com/fearkov/3dsrecomp"]
++recomp3ds = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
++recomp-abi = { git = "https://github.com/meandmydawgcoco-collab/3dsrecomp", rev = "62147d677290208a8bf93344d797c6a7d938247e" }
 diff --git a/crates/zakuro-core/src/cheats.rs b/crates/zakuro-core/src/cheats.rs
 index 1916d1a..e4e0c31 100644
 --- a/crates/zakuro-core/src/cheats.rs
@@ -497,8 +528,65 @@ index 3dba1ab..ffef6e7 100644
 +        assert_eq!(gyroscope_raw([1, 2, 3]), [1, 3, -2]);
 +    }
  }
+diff --git a/crates/zakuro-gpu/shaders/overlay.frag b/crates/zakuro-gpu/shaders/overlay.frag
+index a582871..ce7ae9b 100644
+--- a/crates/zakuro-gpu/shaders/overlay.frag
++++ b/crates/zakuro-gpu/shaders/overlay.frag
+@@ -1,6 +1,6 @@
+ #version 450
+ // colors come premultiplied and in sRGB, a target that expects linear
+-// values gets them converted
++// values gets them converted, and an HDR one gets them as bright as the game's white
+ layout(push_constant) uniform Screen {
+     vec2 size;
+     uint srgb;
+@@ -22,5 +22,9 @@ void main() {
+     if (screen.srgb != 0u) {
+         color.rgb = linear_from_srgb(color.rgb);
+     }
++    // more than 1 is an HDR window's white in nits, which scRGB counts in 80s
++    if (screen.srgb > 1u) {
++        color.rgb *= float(screen.srgb) / 80.0;
++    }
+     out_color = color;
+ }
+diff --git a/crates/zakuro-gpu/shaders/overlay.frag.spv b/crates/zakuro-gpu/shaders/overlay.frag.spv
+index 65051bd34e3522a808579ab8b594021d36791ee1..09b82a5e76089d851c3d046809193f028f6cce52 100644
+GIT binary patch
+literal 2456
+zcmZ9NNpGA*5QaPUj4`(3><K2p*o1^Yf?2W?Cb2`p1Q_BZ2Esm!$75?GZyGNW+&CaO
+zafcIkP|i8?WB3a!5-88}xeI+tORu`>?YF9{t3HqW`;I@6(yla|cBh53v-YJvm;^Ua
+z?DfW6V`^h_Vd~uZS5=Ir{z9l`PZ~@WcCpgxu6l41yaMLIUbLQZ306OuQ~I62N*YS_
+zMzcOUTW{QKw%6C28=GG*cbd!H)lPGv+v~J9yW1UggC$*ewY|KxP!?2Cl<%&hALb78
+zw0h0O-r7oYqqj7FYJ2hQ75FMO46(NhyON&QURz%46@Im-eX-YCYG%^>r#b7cw3aA`
+z_)77%LbJ79_~+o~+PzMP*AKwxyEeMt81g@7zpO>hJQwtHoc;{{daKu3DbA}!|JJrP
+zqm)!fV{gZSx%91V61c*DZpSTr=b+wI=k3<!3~rU`JnkVYICIMl0&`k$<TyaI@sq_g
+zcXA!Z9)OzwN6<TKeZP_keDlbON&F|XEq@wc?I^hS@b*mj`|%&tTea{H;n#+~zZU*e
+z_&@(NHhqR@^Ns<zK<JLb{qf*LEp*55<pS1gzpTOU$a;OdIpy_Fu<y$LmF%C)+!(Jp
+zg>Af=@(TYbop_N0b>@31i{#9w?;Ks$^D?{n?6dkQc5}(A*LSXRhw#s`PXO0AzB5+4
+z!&lOIY<n(myuRO_obeagCxH3voBpNjd;eu@wdV8O{Y~IHNR>5qbvN1Vo3)4T7Ix${
+z?mghUVm=>Xr}WEp<6BsMGxps&_2)Bpf$!BgXXH}%7fh91tuym)+57eVwq~+l!#C#(
+zz`5z$`!m44>)S7X-0bUpvZ{X#sFD9JbFX8Y$Fr+c;hl0boZF{2fW5VU=Jn0~?#Ta&
+z#$H{`oIU)L9MkNsf6#k&4NL>yryccQ$M(KiUgtaC0&>D-pZkDy`F77QbEn!HU>L|-
+ztFw9=n9n-y!a27(Q0p>}8o7vh2iq9u8Zqx;8{_@PsF9192DUNIK4RX-HYVy-BlkDV
+zG`nwikG|f<e!Q=<aPq(9zTUx>vo`yBkKJWoJ-Z9!%&i@{=dd5o{Q;c(I<fZULm>A<
+z?$iCu`TfRxKF0Q)F`rMc<%BEd^CLN&$)`Y#xuRE}VVk2olh5(hy6mqSxrq4!+nDl9
+zzQi{sW}-$eVw%{-lxOl4zA-TqHFC}*`sN<*ZDX6mn&#Q{|K-L@z`s}D=r`x`_v0cu
+z|1O7sGZ<kvm%81VzeBh6_kht7?7RG4pw{z<-G^<?h&_P4zl3jd>_IrSo`?1@w*OlK
+zanBJr^`4J#vv)rY?5DfuV<2jH2HP4!JC3c^-;QIz^O5{_`z*F+{*L<|^Qr%jo_J>e
+F9s%OIu7&^r
+
+delta 580
+zcmYk3%_~Gv7{=dw?|i74TVjKh@==N;D>X67f)qDOO$<#Fi6Ldl;wC9e)7e<rN!B+0
+zApe45q5PidoO0{edC&7a=e*~f`!x7aNt1Y@Y!+F?QoHD;S(=$yza>^+EW5YpCd%AY
+zTyu}{ko$<6?~}=Nly6}sFb*}Mnror7St}V^+6fH&V}@Lb`6+boo|i)I%xls`$aSbM
+zU$5#Rcg|cI#MW^yg)#S8Xt?!aGtaEA*K!qm!Nb6{lr_7zV$a{DRz@vvz1HxWjvI1&
+z)Y8?m%1T{lAGF^H$R7sp<#xbC<~)ponpFLv4yonMfexUJl;7q6dXF_wM&AyK-n0eM
+zbs2pjyFnfH3)!|^o5^T_8invCwZeLV5I&-o-uC(r?h5s{AHTS(4sZ-=UIeYF!!o~D
+LKUv-{ofhE_$RIPH
+
 diff --git a/crates/zakuro-gpu/shaders/present.frag b/crates/zakuro-gpu/shaders/present.frag
-index 9853395..f026183 100644
+index 9853395..130ae12 100644
 --- a/crates/zakuro-gpu/shaders/present.frag
 +++ b/crates/zakuro-gpu/shaders/present.frag
 @@ -5,13 +5,16 @@
@@ -515,11 +603,11 @@ index 9853395..f026183 100644
  // the whole image when it holds just the screen
 -// then how a screen drawn bigger than its pixels gets filtered, 0 smooth, 1 pixels, 2 sharp
 +// then how a screen gets filtered, 0 smooth, 1 pixels, 2 sharp (3 the backdrop), plus 16 times the res it was drawn at,
-+// plus 65536 times the brightness steps
++// plus 65536 times the brightness steps, plus 16777216 times the game's white in tens of nits when the window shows in HDR
  layout(push_constant) uniform Crop {
      layout(offset = 16) vec4 area;
      vec4 bounds;
-@@ -26,41 +29,103 @@ layout(push_constant) uniform Crop {
+@@ -26,41 +29,117 @@ layout(push_constant) uniform Crop {
  #endif
  } crop;
  
@@ -581,9 +669,7 @@ index 9853395..f026183 100644
          }
 -        return texture(image, clamp(at, bounds.xy, bounds.zw)).rgb;
 +        base = sum / float(taps.x * taps.y);
-     }
--    // each sample is bilinear, so it already averages its four texels
--    ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
++    }
 +    if (mode == 2) {
 +        // drawn at a higher res, the game's own textures are still the console's few pixels blended smoothly across
 +        // several of the drawn ones, so the edges get sharpened at that size: half a console pixel around, or a window
@@ -612,6 +698,22 @@ index 9853395..f026183 100644
 +    return steps == 0 ? colour : pow(max(colour, vec3(0.0)), vec3(pow(0.87, float(steps))));
 +}
 +
++// for an HDR window (linear scRGB, 1.0 = 80 nits): the sRGB colour made linear and as bright as the white asked for,
++// its brightest parts lifted further like an HDR picture's highlights, up to 2.5 times the white
++vec3 output_colour(vec3 colour) {
++    int white = (crop.mode >> 24) & 127;
++    if (white == 0) {
++        return colour;
+     }
+-    // each sample is bilinear, so it already averages its four texels
+-    ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
++    vec3 c = clamp(colour, 0.0, 1.0);
++    vec3 linear = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
++    float light = dot(linear, vec3(0.2126, 0.7152, 0.0722));
++    float lift = 1.0 + 1.5 * pow(smoothstep(0.5, 1.0, light), 2.0);
++    return linear * (float(white) * 10.0 / 80.0) * lift;
++}
++
 +// a backdrop for the space around the screens (mode 3): the screen blurred a lot and darkened
 +vec3 backdrop(sampler2D image, vec4 area, vec4 bounds) {
 +    vec2 at = area.xy + uv * area.zw;
@@ -633,123 +735,135 @@ index 9853395..f026183 100644
  void main() {
 +#ifndef STEREO
 +    if ((crop.mode & 15) == 3) {
-+        colour = vec4(brightened(backdrop(screen, crop.area, crop.bounds)), 1.0);
++        colour = vec4(output_colour(brightened(backdrop(screen, crop.area, crop.bounds))), 1.0);
 +        return;
 +    }
 +#endif
  #ifdef STEREO
      vec3 left = shown(screen, crop.area, crop.bounds);
      vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
-@@ -73,12 +138,12 @@ void main() {
+@@ -73,12 +152,12 @@ void main() {
          // Dubois' red and cyan projection, least squares over what the glasses let thru, less ghosting than the plain split
          vec3 red = vec3(dot(left, vec3(0.437, 0.449, 0.164)), dot(left, vec3(-0.062, -0.062, -0.024)), dot(left, vec3(-0.048, -0.050, -0.017)));
          vec3 cyan = vec3(dot(right, vec3(-0.011, -0.032, -0.007)), dot(right, vec3(0.377, 0.761, 0.009)), dot(right, vec3(-0.026, -0.093, 1.234)));
 -        colour = vec4(clamp(red + cyan, 0.0, 1.0), 1.0);
-+        colour = vec4(brightened(clamp(red + cyan, 0.0, 1.0)), 1.0);
++        colour = vec4(output_colour(brightened(clamp(red + cyan, 0.0, 1.0))), 1.0);
      } else {
          // window rows from the top, even ones the left eye's
 -        colour = vec4((int(gl_FragCoord.y) & 1) == 0 ? left : right, 1.0);
-+        colour = vec4(brightened((int(gl_FragCoord.y) & 1) == 0 ? left : right), 1.0);
++        colour = vec4(output_colour(brightened((int(gl_FragCoord.y) & 1) == 0 ? left : right)), 1.0);
      }
  #else
 -    colour = vec4(shown(screen, crop.area, crop.bounds), 1.0);
-+    colour = vec4(brightened(shown(screen, crop.area, crop.bounds)), 1.0);
++    colour = vec4(output_colour(brightened(shown(screen, crop.area, crop.bounds))), 1.0);
  #endif
  }
 diff --git a/crates/zakuro-gpu/shaders/present.frag.spv b/crates/zakuro-gpu/shaders/present.frag.spv
-index 8bcc79ca182343873a025930528d8c31990fa983..16dbfabde955497de8913cd2b915127f9b31391c 100644
+index 8bcc79ca182343873a025930528d8c31990fa983..c9cfb1f23735ca133107897f224189a6326dbe60 100644
 GIT binary patch
-literal 12592
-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
+literal 14136
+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
+Ko_li7z5fGa;ZaEd
 
 literal 5096
 zcmZ9PiFcf36^FkxY3UN$lv1#ukhDO7E;gkLSfMFU!V*Xe*a|9fGBa&MlbM)FLW^4$
@@ -793,102 +907,113 @@ zhMf7n3G=<9+P+zBWz;*2?p=&}KS!5~divzdkMDr*G1l`7bk`Ga={58{Ape$ri7g*7
 yucw$!Wc2X{y8I1kUB5y%Pd?tsuhHc<@T%OqH-TKhJ174ZurK|7bG7|H(Ek9kgUYS|
 
 diff --git a/crates/zakuro-gpu/shaders/present_stereo.frag.spv b/crates/zakuro-gpu/shaders/present_stereo.frag.spv
-index 1d0766a812f36a2b88dd2101671167c39d4d2b5d..3a5a3776ce2d454cd756150921d354622d98c497 100644
+index 1d0766a812f36a2b88dd2101671167c39d4d2b5d..a872d388758d19ba16c7c002e6d130783a93eabd 100644
 GIT binary patch
-literal 12916
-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
+literal 14460
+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
 
 literal 7360
 zcmZ9P37pkc703U>FeCepiYUym2+ATLt0D}bjwJ=AiCH-gGY^;?=Fz+v5X%A-Gf~>i
@@ -1067,7 +1192,7 @@ index 57b6c42..6bae9c4 100644
              if let Some(location) = gl.get_uniform_location(program, "orientation") {
                  gl.uniform_1_i32(Some(&location), self.orientation.clockwise_angle());
 diff --git a/crates/zakuro-gpu/src/backend/mod.rs b/crates/zakuro-gpu/src/backend/mod.rs
-index b60cb43..57f76eb 100644
+index b60cb43..bad6f0f 100644
 --- a/crates/zakuro-gpu/src/backend/mod.rs
 +++ b/crates/zakuro-gpu/src/backend/mod.rs
 @@ -31,6 +31,8 @@ pub struct GpuScreen {
@@ -1079,7 +1204,7 @@ index b60cb43..57f76eb 100644
  }
  
  /// what's drawn over the screens, a UI, as textured triangles in window pixels
-@@ -98,6 +100,73 @@ pub enum ScreenLayout {
+@@ -98,6 +100,122 @@ pub enum ScreenLayout {
      BottomOnly,
      /// the top screen big, the bottom one small at its lower right
      LargeTop,
@@ -1130,6 +1255,55 @@ index b60cb43..57f76eb 100644
 +    (BRIGHTNESS.load(std::sync::atomic::Ordering::Relaxed) & 255) << 16
 +}
 +
++/// HDR output asked for: how bright the game's white shows in nits, 0 for off. read when the window's made
++static HDR_WHITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
++/// whether the window really shows in HDR, the screen and driver offering it
++static HDR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// asks for HDR output w/ the game's white at nits (100 to 500), 0 for plain SDR. turning it on or off takes a restart,
++/// the brightness changes right away
++pub fn set_hdr(nits: i32) {
++    HDR_WHITE.store(if nits <= 0 { 0 } else { nits.clamp(80, 1000) }, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// whether HDR output's asked for
++pub(crate) fn hdr_wanted() -> bool {
++    HDR_WHITE.load(std::sync::atomic::Ordering::Relaxed) > 0
++}
++
++/// the game's white in nits while HDR shows, 200 when asked for none
++pub(crate) fn hdr_white() -> i32 {
++    match HDR_WHITE.load(std::sync::atomic::Ordering::Relaxed) {
++        0 => 200,
++        nits => nits,
++    }
++}
++
++/// whether the window shows in HDR now
++pub fn hdr_active() -> bool {
++    HDR_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub(crate) fn set_hdr_active(active: bool) {
++    HDR_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// HDR as the present shader takes it, the white in tens of nits in the mode's top byte, 0 for SDR
++pub(crate) fn hdr_bits(active: bool) -> i32 {
++    if active { (hdr_white() / 10).clamp(1, 127) << 24 } else { 0 }
++}
++
++/// textures shown up close keep their pixels sharp instead of blended
++static PIXEL_TEXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub fn set_pixel_textures(on: bool) {
++    PIXEL_TEXTURES.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn pixel_textures() -> bool {
++    PIXEL_TEXTURES.load(std::sync::atomic::Ordering::Relaxed)
++}
++
 +/// where the backdrops go: the leftmost screen's stretched to the window's left edge, the rightmost one's to its right,
 +/// each the window's full height
 +pub fn backdrops(places: &[(Viewport, Shown)], window_width: f32, window_height: f32) -> Vec<(Viewport, Shown)> {
@@ -1153,7 +1327,7 @@ index b60cb43..57f76eb 100644
  }
  
  /// the orientation of both screens, north is up
-@@ -160,8 +229,9 @@ impl ScreenLayout {
+@@ -160,8 +278,9 @@ impl ScreenLayout {
          match self {
              ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
              ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
@@ -1164,7 +1338,7 @@ index b60cb43..57f76eb 100644
              ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
          }
      }
-@@ -171,6 +241,9 @@ impl ScreenLayout {
+@@ -171,6 +290,9 @@ impl ScreenLayout {
  /// a wider one shows a game that a widescreen code makes draw a wider scene into the same 400x240
  pub const TOP_WIDTH: f32 = 400.0;
  
@@ -1174,7 +1348,7 @@ index b60cb43..57f76eb 100644
  /// the bottom screen's size next to the big top one, half the console's
  const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
  
-@@ -190,11 +263,12 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -190,11 +312,12 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
          scale = scale.floor();
      }
  
@@ -1189,7 +1363,7 @@ index b60cb43..57f76eb 100644
      });
      let bottom = match arrangement {
          // the bottom screen is narrower, so it's centered under the top one
-@@ -223,6 +297,22 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -223,6 +346,22 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
              })
          }
          ScreenLayout::TopOnly => None,
@@ -1212,7 +1386,7 @@ index b60cb43..57f76eb 100644
          ScreenLayout::BottomOnly => Some(Viewport {
              x: 0.0,
              y: 0.0,
-@@ -252,10 +342,11 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
+@@ -252,10 +391,11 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout,
          offset_x = offset_x.floor();
          offset_y = offset_y.floor();
      }
@@ -1228,7 +1402,7 @@ index b60cb43..57f76eb 100644
      };
      (top.map(offset), bottom.map(offset))
  }
-@@ -382,6 +473,16 @@ mod tests {
+@@ -382,6 +522,16 @@ mod tests {
          (viewport.x, viewport.y, viewport.width, viewport.height)
      }
  
@@ -1246,7 +1420,7 @@ index b60cb43..57f76eb 100644
      fn layout_keeps_the_aspect_ratio_and_centers() {
          // a window exactly 400x480 needs no scaling or offset
 diff --git a/crates/zakuro-gpu/src/backend/vulkan.rs b/crates/zakuro-gpu/src/backend/vulkan.rs
-index 2fac461..a6421fb 100644
+index 2fac461..b6c67b0 100644
 --- a/crates/zakuro-gpu/src/backend/vulkan.rs
 +++ b/crates/zakuro-gpu/src/backend/vulkan.rs
 @@ -130,6 +130,62 @@ pub struct VulkanPresenter {
@@ -1312,7 +1486,28 @@ index 2fac461..a6421fb 100644
  }
  
  impl VulkanPresenter {
-@@ -408,6 +464,9 @@ impl VulkanPresenter {
+@@ -219,6 +275,11 @@ impl VulkanPresenter {
+ 
+         let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
+         let surface_format = choose_format(&surface_instance, physical_device, surface)?;
++        let hdr = is_hdr(surface_format);
++        super::set_hdr_active(hdr);
++        if super::hdr_wanted() {
++            log::info!("HDR output {}", if hdr { "on" } else { "asked for, but this screen or driver doesn't offer it" });
++        }
+         let render_pass = create_render_pass(&device, surface_format.format)?;
+ 
+         let descriptor_layout = create_descriptor_layout(&device, 1)?;
+@@ -228,7 +289,7 @@ impl VulkanPresenter {
+         let (stereo_pipeline_layout, stereo_pipeline) =
+             create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS)?;
+         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
+-        let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
++        let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb, hdr)?;
+ 
+         let sampler = unsafe {
+             device.create_sampler(
+@@ -408,6 +469,9 @@ impl VulkanPresenter {
              integer: false,
              stereo: Stereo::default(),
              stale: false,
@@ -1322,11 +1517,15 @@ index 2fac461..a6421fb 100644
          };
  
          presenter.build_swapchain()?;
-@@ -477,6 +536,13 @@ impl VulkanPresenter {
+@@ -477,6 +541,17 @@ impl VulkanPresenter {
              log::info!("presenting in {} mode, of {}", name(present_mode), all.join(", "));
          }
  
 +        // copied from too only for ZAKURO_SHOT
++        if self.shot.is_some() && is_hdr(self.surface_format) {
++            log::warn!("ZAKURO_SHOT: no shots w/ HDR output");
++            self.shot = None;
++        }
 +        let copyable = self.shot.is_some() && capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
 +        let usage = if copyable { vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
 +        if self.shot.is_some() && !copyable {
@@ -1336,7 +1535,7 @@ index 2fac461..a6421fb 100644
          let old = self.swapchain;
          let info = vk::SwapchainCreateInfoKHR::default()
              .surface(self.surface)
-@@ -485,7 +551,7 @@ impl VulkanPresenter {
+@@ -485,7 +560,7 @@ impl VulkanPresenter {
              .image_color_space(self.surface_format.color_space)
              .image_extent(extent)
              .image_array_layers(1)
@@ -1345,7 +1544,7 @@ index 2fac461..a6421fb 100644
              .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
              .pre_transform(capabilities.current_transform)
              .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-@@ -506,6 +572,7 @@ impl VulkanPresenter {
+@@ -506,6 +581,7 @@ impl VulkanPresenter {
  
          let images = unsafe { self.swapchain_device.get_swapchain_images(swapchain) }
              .map_err(vk_fail("getting swapchain images"))?;
@@ -1353,7 +1552,7 @@ index 2fac461..a6421fb 100644
  
          for image in images {
              let view = unsafe {
-@@ -547,6 +614,99 @@ impl VulkanPresenter {
+@@ -547,6 +623,99 @@ impl VulkanPresenter {
          Ok(())
      }
  
@@ -1453,7 +1652,7 @@ index 2fac461..a6421fb 100644
      fn destroy_swapchain_resources(&mut self) {
          unsafe {
              for framebuffer in self.framebuffers.drain(..) {
-@@ -754,17 +914,37 @@ impl VulkanPresenter {
+@@ -754,17 +923,37 @@ impl VulkanPresenter {
                  vk::SubpassContents::INLINE,
              );
              // each screen's set and place in its image
@@ -1499,7 +1698,7 @@ index 2fac461..a6421fb 100644
                  let index = match shown {
                      Shown::Top | Shown::Both => 0,
                      Shown::Bottom => 1,
-@@ -772,7 +952,12 @@ impl VulkanPresenter {
+@@ -772,7 +961,12 @@ impl VulkanPresenter {
                  };
                  let Some((descriptor, area)) = crop(index) else { continue };
                  let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
@@ -1508,12 +1707,12 @@ index 2fac461..a6421fb 100644
 +                    Source::Gpu(gpu) => gpu.scale,
 +                    _ => self.screens[index].height / 240,
 +                };
-+                let mode = if blurred { 3 } else { self.filter.mode() | (scale as i32 & 255) << 4 } | super::brightness_bits();
++                let mode = if blurred { 3 } else { self.filter.mode() | (scale as i32 & 255) << 4 } | super::brightness_bits() | super::hdr_bits(is_hdr(self.surface_format));
 +                constants.extend_from_slice(&mode.to_le_bytes());
                  let (pipeline, layout, set) = if shown == Shown::Both {
                      // then how the eyes show, and the right eye's place
                      let Some((_, right)) = crop(2) else { continue };
-@@ -902,16 +1087,28 @@ impl Presenter for VulkanPresenter {
+@@ -902,16 +1096,28 @@ impl Presenter for VulkanPresenter {
          let signal = [self.render_finished[frame]];
          let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
          let buffers = [command_buffer];
@@ -1545,7 +1744,7 @@ index 2fac461..a6421fb 100644
  
          let swapchains = [self.swapchain];
          let indices = [image_index];
-@@ -920,6 +1117,9 @@ impl Presenter for VulkanPresenter {
+@@ -920,6 +1126,9 @@ impl Presenter for VulkanPresenter {
              .swapchains(&swapchains)
              .image_indices(&indices);
          let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
@@ -1555,8 +1754,88 @@ index 2fac461..a6421fb 100644
  
          self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
  
+@@ -1058,6 +1267,11 @@ fn pick_device(
+         .ok_or_else(|| fail("no Vulkan device can present to this window"))
+ }
+ 
++/// a format the window shows in HDR
++fn is_hdr(format: vk::SurfaceFormatKHR) -> bool {
++    format.format == vk::Format::R16G16B16A16_SFLOAT && format.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
++}
++
+ fn choose_format(
+     surface_instance: &ash::khr::surface::Instance,
+     physical_device: vk::PhysicalDevice,
+@@ -1068,6 +1282,12 @@ fn choose_format(
+     }
+     .map_err(vk_fail("querying surface formats"))?;
+ 
++    // HDR: linear scRGB in half floats, which Windows puts on an HDR screen w/ the game's white as bright as asked
++    if super::hdr_wanted() {
++        if let Some(&format) = formats.iter().find(|&&f| is_hdr(f)) {
++            return Ok(format);
++        }
++    }
+     // the emulator makes straight sRGB ish bytes, so an UNORM target keeps them looking like the console does
+     formats
+         .iter()
+diff --git a/crates/zakuro-gpu/src/backend/vulkan_overlay.rs b/crates/zakuro-gpu/src/backend/vulkan_overlay.rs
+index 853e4d4..58f9214 100644
+--- a/crates/zakuro-gpu/src/backend/vulkan_overlay.rs
++++ b/crates/zakuro-gpu/src/backend/vulkan_overlay.rs
+@@ -62,6 +62,8 @@ pub(super) struct OverlayPainter {
+     pending: Vec<OverlayTexture>,
+     pending_free: Vec<u64>,
+     srgb: bool,
++    /// the window shows in HDR, the menus' white as bright as the game's
++    hdr: bool,
+ }
+ 
+ impl OverlayPainter {
+@@ -70,6 +72,7 @@ impl OverlayPainter {
+         render_pass: vk::RenderPass,
+         frames: usize,
+         srgb: bool,
++        hdr: bool,
+     ) -> Result<OverlayPainter, PresentError> {
+         let bindings = [vk::DescriptorSetLayoutBinding::default()
+             .binding(0)
+@@ -125,6 +128,7 @@ impl OverlayPainter {
+             pending: Vec::new(),
+             pending_free: Vec::new(),
+             srgb,
++            hdr,
+         })
+     }
+ 
+@@ -238,7 +242,7 @@ impl OverlayPainter {
+         if overlay.meshes.is_empty() || extent.width == 0 || extent.height == 0 {
+             return;
+         }
+-        let push = Push { size: [extent.width as f32, extent.height as f32], srgb: self.srgb as u32, _pad: 0 };
++        let push = Push { size: [extent.width as f32, extent.height as f32], srgb: if self.hdr { super::hdr_white() as u32 } else { self.srgb as u32 }, _pad: 0 };
+         // safe bc we're recording inside the render pass the pipeline was made for, w/ buffers the upload filled for this frame
+         unsafe {
+             device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+diff --git a/crates/zakuro-gpu/src/instance.rs b/crates/zakuro-gpu/src/instance.rs
+index 057d0e7..5556c3e 100644
+--- a/crates/zakuro-gpu/src/instance.rs
++++ b/crates/zakuro-gpu/src/instance.rs
+@@ -56,6 +56,12 @@ pub(crate) fn new(entry: &ash::Entry, application: &vk::ApplicationInfo, extensi
+     let portable = available.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME));
+     let mut extensions = extensions.to_vec();
+     let mut flags = vk::InstanceCreateFlags::empty();
++    // HDR output's colour spaces, offered by most Windows drivers
++    if available.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::swapchain_colorspace::NAME))
++        && !extensions.iter().any(|&name| unsafe { CStr::from_ptr(name) } == ash::ext::swapchain_colorspace::NAME)
++    {
++        extensions.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
++    }
+     if portable {
+         extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
+         flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..98c7274 100644
+index 2b4a1e9..3f5776b 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,15 +20,19 @@ pub mod shader;
@@ -1569,7 +1848,7 @@ index 2b4a1e9..98c7274 100644
  pub use interpolation::Matches;
  use registers::*;
 -pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
-+pub use backend::{backdrop, bottom_piece, layout, place, set_backdrop, set_bottom_piece, set_brightness, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
++pub use backend::{backdrop, bottom_piece, layout, place, set_backdrop, set_bottom_piece, set_brightness, set_hdr, hdr_active, set_pixel_textures, pixel_textures, BottomPiece, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
  pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
  #[cfg(feature = "vulkan")]
  pub use device::SharedDevice;
@@ -1727,10 +2006,22 @@ index 97e2f48..a467a8e 100644
  /// what draw reads of memory first (the index buffer and the vertices it names) handed w/ the state shading takes
  /// to another thread, which shades, clips and places them for the real walk's draw
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..d90b534 100644
+index 617c3c5..c74e4c9 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
-@@ -3999,6 +3999,10 @@ impl Hardware {
+@@ -3822,6 +3822,11 @@ impl Hardware {
+                             }
+                         }
+                     };
++                    let mut filtering = filtering;
++                    if crate::backend::pixel_textures() {
++                        // textures up close show their own pixels, at any res
++                        filtering.magnify = false;
++                    }
+                     samplers[unit] = self.sampler(filtering)?;
+                     enabled |= 1 << unit;
+                 }
+@@ -3999,6 +4004,10 @@ impl Hardware {
              Geometry::Placed { .. } => (0.0, 0.0, width, height),
          };
          let y = y + raise as f32;
@@ -1741,7 +2032,7 @@ index 617c3c5..d90b534 100644
          let cull = match draw.geometry {
              Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
              Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
-@@ -5045,6 +5049,7 @@ impl Hardware {
+@@ -5045,6 +5054,7 @@ impl Hardware {
          Ok(Some(crate::GpuScreen {
              view,
              area: [left / width, top / height, (right - left) / width, (bottom - top) / height],
@@ -2270,7 +2561,7 @@ index 0000000..55dde36
 +    }
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..c3970e2 100644
+index 301e984..f0159a4 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -2743,7 +3034,34 @@ index 301e984..c3970e2 100644
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -547,11 +931,12 @@ impl ApplicationHandler for App {
+@@ -515,6 +899,16 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
+     playing && behind && waits && skipped < MAX_SKIPPED
+ }
+ 
++/// HDR's row in the X menu: whether it's on, and whether that waits for a restart
++fn hdr_state(wanted: bool) -> &'static str {
++    match (wanted, zakuro_gpu::hdr_active()) {
++        (true, true) => "On",
++        (true, false) => "On (restart, needs Windows' HDR)",
++        (false, true) => "Off (after a restart)",
++        (false, false) => "Off",
++    }
++}
++
+ /// what the player is told when the 3D can't be drawn on the GPU
+ const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't working on this computer, so it's drawn in software. \
+ Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
+@@ -527,6 +921,9 @@ impl ApplicationHandler for App {
+         }
+ 
+         let size = self.window_size();
++        // HDR is picked w/ the window's format, so it's asked for first
++        zakuro_gpu::set_hdr(if self.settings.hdr { self.settings.hdr_white } else { 0 });
++        zakuro_gpu::set_pixel_textures(self.settings.pixel_textures);
+         let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
+         if let Some((x, y)) = self.options.at {
+             attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+@@ -547,11 +944,12 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -2757,7 +3075,7 @@ index 301e984..c3970e2 100644
                  self.gui = Some(Gui::new(&window));
                  self.window = Some(window);
                  self.backend = Some(backend);
-@@ -614,6 +999,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +1012,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -2787,7 +3105,7 @@ index 301e984..c3970e2 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -701,9 +1109,19 @@ impl App {
+@@ -701,9 +1122,19 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -2807,7 +3125,7 @@ index 301e984..c3970e2 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +1142,10 @@ impl App {
+@@ -724,6 +1155,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -2818,7 +3136,7 @@ index 301e984..c3970e2 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1175,8 @@ impl App {
+@@ -753,6 +1188,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -2827,7 +3145,7 @@ index 301e984..c3970e2 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1234,7 @@ impl App {
+@@ -810,6 +1247,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -2835,7 +3153,7 @@ index 301e984..c3970e2 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1247,7 @@ impl App {
+@@ -822,6 +1260,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -2843,7 +3161,7 @@ index 301e984..c3970e2 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1289,10 @@ impl App {
+@@ -863,6 +1302,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -2854,7 +3172,7 @@ index 301e984..c3970e2 100644
                  _ => {}
              }
          }
-@@ -882,12 +1312,61 @@ impl App {
+@@ -882,12 +1325,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -2916,7 +3234,7 @@ index 301e984..c3970e2 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1374,17 @@ impl App {
+@@ -895,6 +1387,17 @@ impl App {
          }
      }
  
@@ -2934,7 +3252,7 @@ index 301e984..c3970e2 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1394,10 @@ impl App {
+@@ -904,7 +1407,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -2946,7 +3264,7 @@ index 301e984..c3970e2 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1408,23 @@ impl App {
+@@ -915,12 +1421,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -2971,7 +3289,7 @@ index 301e984..c3970e2 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1473,7 @@ impl App {
+@@ -969,6 +1486,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -2979,7 +3297,7 @@ index 301e984..c3970e2 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1541,12 @@ impl App {
+@@ -1036,6 +1554,12 @@ impl App {
          }
      }
  
@@ -2992,11 +3310,16 @@ index 301e984..c3970e2 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1043,14 +1554,16 @@ impl App {
+@@ -1043,14 +1567,21 @@ impl App {
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
              backend.set_stereo(self.active.stereo());
          }
 +        zakuro_gpu::set_brightness(self.active.brightness);
++        // on and off take a restart, the white's brightness changes now
++        if zakuro_gpu::hdr_active() {
++            zakuro_gpu::set_hdr(self.settings.hdr_white);
++        }
++        zakuro_gpu::set_pixel_textures(self.settings.pixel_textures);
          let scale = if self.options.scale.is_none() { self.active.scale.max(1) } else { self.scale };
          if scale != self.scale || self.active.layout != self.layout || self.active.orientation != self.orientation || self.active.top_shape != self.top_shape {
              self.scale = scale;
@@ -3010,7 +3333,7 @@ index 301e984..c3970e2 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1866,15 @@ impl App {
+@@ -1353,11 +1884,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -3029,7 +3352,7 @@ index 301e984..c3970e2 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1902,7 @@ impl App {
+@@ -1385,7 +1920,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -3038,7 +3361,7 @@ index 301e984..c3970e2 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1941,12 @@ impl App {
+@@ -1424,7 +1959,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -3052,7 +3375,7 @@ index 301e984..c3970e2 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1965,99 @@ impl App {
+@@ -1443,19 +1983,99 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -3153,7 +3476,7 @@ index 301e984..c3970e2 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2213,11 @@ impl App {
+@@ -1611,6 +2231,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3165,7 +3488,7 @@ index 301e984..c3970e2 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2229,8 @@ impl App {
+@@ -1622,6 +2247,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -3174,7 +3497,7 @@ index 301e984..c3970e2 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2244,22 @@ impl App {
+@@ -1635,17 +2262,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3199,7 +3522,7 @@ index 301e984..c3970e2 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2272,242 @@ impl App {
+@@ -1658,6 +2290,268 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -3254,6 +3577,9 @@ index 301e984..c3970e2 100644
 +                Row::new("Bottom screen", on(!self.bottom_off), "Off hides it in the smart layout. Same as holding the right stick."),
 +                Row::new("Both screens", on(self.inset), "Side by side in the smart layout. Same as clicking the right stick."),
 +                Row::new("Show FPS", on(self.settings.show_fps), ""),
++                Row::new("HDR", Some(hdr_state(self.settings.hdr).to_owned()), "For an HDR screen with Windows' HDR turned on. Switching it on or off takes effect the next time the game starts."),
++                Row::new("HDR brightness", Some(format!("{} nits", self.settings.hdr_white)), "How bright white is in HDR. The brightest parts go up to 2.5 times that. Try 200, more for a bright room."),
++                Row::new("Pixel textures", on(self.settings.pixel_textures), "Sprites and textures up close keep their 3DS pixels instead of being smoothed. The 3D stays sharp at your resolution."),
 +            ],
 +            Tab::TestSpots => {
 +                let id = self.program_id().unwrap_or(0);
@@ -3313,7 +3639,7 @@ index 301e984..c3970e2 100644
 +            }
 +            Tab::Display => {
 +                // Brightness and Filter are shown first, the rows after them in their old order
-+                let row = match row { 0 => 8, 1 => 7, row => row - 2 };
++                let row = match row { 0 => 8, 1 => 7, row @ 9.. => row, row => row - 2 };
 +                match row {
 +                    0 => {
 +                        let smart = !self.active.smart_layout;
@@ -3368,6 +3694,29 @@ index 301e984..c3970e2 100644
 +                            own.brightness = Some(steps);
 +                        }
 +                        self.menus.toast = Some((format!("Brightness {}", settings::brightness_name(steps)), Instant::now()));
++                    }
++                    9 => {
++                        self.settings.hdr = !self.settings.hdr;
++                        let text = match (self.settings.hdr, zakuro_gpu::hdr_active()) {
++                            (true, true) | (false, false) => format!("HDR {}", if self.settings.hdr { "on" } else { "off" }),
++                            (true, false) => "HDR on from the next start (Windows' HDR has to be on)".to_owned(),
++                            (false, true) => "HDR off from the next start".to_owned(),
++                        };
++                        self.menus.toast = Some((text, Instant::now()));
++                    }
++                    10 => {
++                        let (lowest, highest) = (*settings::HDR_WHITE.start(), *settings::HDR_WHITE.end());
++                        let white = self.settings.hdr_white;
++                        self.settings.hdr_white = match step {
++                            0 if white >= highest => lowest,
++                            0 => white + 25,
++                            step => (white + step * 25).clamp(lowest, highest),
++                        };
++                        self.menus.toast = Some((format!("HDR brightness {} nits", self.settings.hdr_white), Instant::now()));
++                    }
++                    11 => {
++                        self.settings.pixel_textures = !self.settings.pixel_textures;
++                        self.menus.toast = Some((format!("Pixel textures {}", if self.settings.pixel_textures { "on" } else { "off" }), Instant::now()));
 +                    }
 +                    _ => return,
 +                }
@@ -3442,7 +3791,7 @@ index 301e984..c3970e2 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2533,7 @@ impl App {
+@@ -1683,6 +2577,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -3450,7 +3799,7 @@ index 301e984..c3970e2 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2552,7 @@ impl App {
+@@ -1701,6 +2596,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -3458,7 +3807,7 @@ index 301e984..c3970e2 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2577,9 @@ impl App {
+@@ -1725,6 +2621,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -3469,14 +3818,22 @@ index 301e984..c3970e2 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..5f46d15 100644
+index d3478f8..0b0451e 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -728,8 +728,11 @@ impl Menus {
+@@ -728,8 +728,19 @@ impl Menus {
                  screens(ui, &mut settings.layout);
                  rotation(ui, &mut settings.orientation);
                  filter(ui, &mut settings.filter);
 +                brightness(ui, &mut settings.brightness);
++                ui.checkbox(&mut settings.hdr, "HDR (for an HDR screen, takes effect next start)")
++                    .on_hover_text("Shows the game in HDR when Windows' HDR is turned on for your screen. Switching it on or off takes effect the next time the game starts.");
++                ui.add_enabled_ui(settings.hdr, |ui| {
++                    ui.add(egui::Slider::new(&mut settings.hdr_white, crate::settings::HDR_WHITE).step_by(25.0).text("HDR brightness").suffix(" nits"))
++                        .on_hover_text("How bright white is in HDR. The brightest parts go up to 2.5 times that.");
++                });
++                ui.checkbox(&mut settings.pixel_textures, "Pixel textures")
++                    .on_hover_text("Sprites and textures up close keep their 3DS pixels instead of being smoothed. The 3D stays sharp at your resolution.");
                  integer_scale(ui, &mut settings.integer_scale);
                  top_shape(ui, &mut settings.top_shape);
 +                ui.checkbox(&mut settings.widescreen_3d, "Draw the 3D wider to fill a wide top screen")
@@ -3484,7 +3841,7 @@ index d3478f8..5f46d15 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -823,6 +826,23 @@ impl Menus {
+@@ -823,6 +834,23 @@ impl Menus {
                  }
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
@@ -3508,7 +3865,7 @@ index d3478f8..5f46d15 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-@@ -883,6 +903,7 @@ impl Menus {
+@@ -883,6 +911,7 @@ impl Menus {
                  own(ui, &mut game.layout, &general.layout, screens);
                  own(ui, &mut game.orientation, &general.orientation, rotation);
                  own(ui, &mut game.filter, &general.filter, filter);
@@ -3516,7 +3873,7 @@ index d3478f8..5f46d15 100644
                  own(ui, &mut game.integer_scale, &general.integer_scale, integer_scale);
                  own(ui, &mut game.top_shape, &general.top_shape, top_shape);
                  own(ui, &mut game.stereo, &general.stereo, stereo_3d);
-@@ -1070,7 +1091,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1070,7 +1099,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
              }
          })
          .response
@@ -4102,16 +4459,19 @@ index 6d8b6b7..1e91e6e 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..4c3ead6 100644
+index 5f8d429..00ee70c 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
-@@ -129,6 +129,19 @@ impl Filter {
+@@ -129,6 +129,22 @@ impl Filter {
      }
  }
  
 +/// the brightness steps there are, darker than the game's own to much brighter.
 +/// each lifts the dark and middle tones (a gamma curve), black stays black and white stays white
 +pub const BRIGHTNESS: std::ops::RangeInclusive<i32> = -2..=6;
++
++/// how bright the game's white can be set to show in HDR, in nits
++pub const HDR_WHITE: std::ops::RangeInclusive<i32> = 100..=500;
 +
 +/// a brightness step as the menus show it
 +pub fn brightness_name(steps: i32) -> String {
@@ -4125,7 +4485,7 @@ index 5f8d429..4c3ead6 100644
  /// the top screen's shape
  /// a game draws into 400x240 whatever this is,
  /// so anything but the console's own only looks right w/ a widescreen code on,
-@@ -510,6 +523,7 @@ pub struct GameSettings {
+@@ -510,6 +526,7 @@ pub struct GameSettings {
      pub orientation: Option<Orientation>,
      #[serde(deserialize_with = "or_default")]
      pub filter: Option<Filter>,
@@ -4133,7 +4493,7 @@ index 5f8d429..4c3ead6 100644
      pub integer_scale: Option<bool>,
      #[serde(deserialize_with = "or_default")]
      pub top_shape: Option<TopShape>,
-@@ -519,6 +533,8 @@ pub struct GameSettings {
+@@ -519,6 +536,8 @@ pub struct GameSettings {
      #[serde(deserialize_with = "or_default")]
      pub language: Option<Language>,
      pub recompiled: Option<bool>,
@@ -4142,7 +4502,7 @@ index 5f8d429..4c3ead6 100644
  }
  
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-@@ -550,6 +566,8 @@ pub struct Settings {
+@@ -550,6 +569,8 @@ pub struct Settings {
      /// how the screens' pixels look scaled up
      #[serde(deserialize_with = "or_default")]
      pub filter: Filter,
@@ -4151,7 +4511,7 @@ index 5f8d429..4c3ead6 100644
      /// only scale the screens by whole numbers, leaving a border
      pub integer_scale: bool,
      /// how wide the top screen shows
-@@ -583,6 +601,22 @@ pub struct Settings {
+@@ -583,6 +604,28 @@ pub struct Settings {
      /// what the console's mic hears
      #[serde(deserialize_with = "or_default")]
      pub microphone: MicrophoneSource,
@@ -4169,20 +4529,29 @@ index 5f8d429..4c3ead6 100644
 +    pub invert_gyro_y: bool,
 +    /// with a top screen wider than the console's, the game's 3D is drawn wider to fill it instead of stretched
 +    pub widescreen_3d: bool,
++    /// show in HDR on a screen that has it (Windows' HDR on), read when the window opens
++    pub hdr: bool,
++    /// how bright the game's white shows in HDR, in nits, see HDR_WHITE
++    pub hdr_white: i32,
++    /// textures up close keep their own pixels sharp instead of blended, sprites look like pixel art
++    pub pixel_textures: bool,
 +    /// the screens arranged by what the game shows, see smart_layout, meant to be turned on for a game
 +    pub smart_layout: bool,
      /// the name the player goes by in rooms, the console's own too
      pub nickname: String,
      /// the number that tells this console apart over local wireless, made once
-@@ -608,6 +642,7 @@ impl Default for Settings {
+@@ -608,6 +651,10 @@ impl Default for Settings {
              layout: Screens::Stacked,
              orientation: Orientation::North,
              filter: Filter::Smooth,
 +            brightness: 0,
++            hdr: false,
++            hdr_white: 200,
++            pixel_textures: false,
              integer_scale: false,
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
-@@ -625,6 +660,15 @@ impl Default for Settings {
+@@ -625,6 +672,15 @@ impl Default for Settings {
              camera: CameraSource::Webcam,
              camera_picture: None,
              microphone: MicrophoneSource::Nothing,
@@ -4198,7 +4567,7 @@ index 5f8d429..4c3ead6 100644
              nickname: String::new(),
              console_id: 0,
              room_address: String::new(),
-@@ -656,12 +700,14 @@ impl GameSettings {
+@@ -656,12 +712,14 @@ impl GameSettings {
          settings.layout = self.layout.unwrap_or(settings.layout);
          settings.orientation = self.orientation.unwrap_or(settings.orientation);
          settings.filter = self.filter.unwrap_or(settings.filter);
@@ -4439,4 +4808,53 @@ index 0000000..dfc5133
 +        assert!(smart.update(alone).is_none());
 +        assert!(smart.update(alone).is_some());
 +    }
++}
+diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
+index 5199c13..b295b65 100644
+--- a/crates/zakuro/src/zig.rs
++++ b/crates/zakuro/src/zig.rs
+@@ -70,7 +70,7 @@ enum Fetcher {
+ impl Fetcher {
+     fn find() -> Option<Fetcher> {
+         let runs = |program: &str| {
+-            Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
++            hidden(Command::new(program)).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+         };
+         [Fetcher::Curl, Fetcher::Wget].into_iter().find(|fetcher| runs(fetcher.program()))
+     }
+@@ -85,6 +85,7 @@ impl Fetcher {
+     /// a command downloading url to path, or to its output w/o one, giving up after seconds
+     fn command(self, url: &str, path: Option<&Path>, seconds: u32) -> Command {
+         let mut command = Command::new(self.program());
++        hide_window(&mut command);
+         match self {
+             Fetcher::Curl => {
+                 command.args(["-fL", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", &seconds.to_string()]);
+@@ -227,7 +228,7 @@ fn unpack(archive: &Path, tools: &Path) -> Result<(), String> {
+     let _ = std::fs::remove_dir_all(&staging);
+     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+     let xz = archive.to_string_lossy().ends_with(".tar.xz.part");
+-    let status = Command::new("tar")
++    let status = hidden(Command::new("tar"))
+         .arg(if xz { "-xJf" } else { "-xf" })
+         .arg(archive)
+         .arg("-C")
+@@ -295,3 +296,18 @@ mod tests {
+         std::fs::remove_file(path).unwrap();
+     }
+ }
++
++/// keeps a console tool (curl, wget, tar) from opening a window of its own on Windows, as Zakuro has no console
++#[cfg(windows)]
++fn hide_window(command: &mut Command) {
++    use std::os::windows::process::CommandExt;
++    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
++}
++
++#[cfg(not(windows))]
++fn hide_window(_: &mut Command) {}
++
++fn hidden(mut command: Command) -> Command {
++    hide_window(&mut command);
++    command
 +}
