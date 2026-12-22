@@ -209,7 +209,7 @@ index 0e0f752..69216f5 100644
          0x084C => {
              let archive_id = buffer.get(&mut system.memory, 1);
 diff --git a/crates/zakuro-core/src/services/hid.rs b/crates/zakuro-core/src/services/hid.rs
-index 3dba1ab..ffef6e7 100644
+index 3dba1ab..174e391 100644
 --- a/crates/zakuro-core/src/services/hid.rs
 +++ b/crates/zakuro-core/src/services/hid.rs
 @@ -1,6 +1,7 @@
@@ -220,7 +220,7 @@ index 3dba1ab..ffef6e7 100644
  use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
  use crate::kernel::object::{KObject, SharedMemory};
  use crate::kernel::sync::ResetType;
-@@ -23,8 +24,25 @@ const ONE_G: f32 = 512.0;
+@@ -23,8 +24,49 @@ const ONE_G: f32 = 512.0;
  /// what the gyroscope reads for one degree a second, what
  /// GetGyroscopeLowRawToDpsCoefficient tells titles
  const GYROSCOPE_PER_DPS: f32 = 14.375;
@@ -234,11 +234,35 @@ index 3dba1ab..ffef6e7 100644
 +pub struct Aim {
 +    pub stick_speed: f32,
 +    pub device_turn: [f32; 2],
++    /// the circle pad leans the console while it's held over and lets it back level after,
++    /// for titles that steer by tilting it, like Dream Team's special attacks
++    pub stick_steers: bool,
 +}
 +
 +pub const DEFAULT_STICK_SPEED: f32 = 270.0;
 +
-+pub static AIM: std::sync::Mutex<Aim> = std::sync::Mutex::new(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++pub static AIM: std::sync::Mutex<Aim> = std::sync::Mutex::new(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2], stick_steers: false });
++/// how far the circle pad leans the console at full lean, about what a player's hands do, in radians. its left and right
++/// turn it like a steering wheel, which a console held between flat and upright reads as some of a roll and some of a turn,
++/// titles look at one or the other. its up and down tip it back and forth
++const STEER_ROLL: f32 = 0.7;
++const STEER_TURN: f32 = 0.45;
++const STEER_TIP: f32 = 0.35;
++/// the most of a full lean it moves in a frame, a hand's quick turn, a gyroscope reads nothing faster than 2000 degrees a second
++const STEER_STEP: f32 = 0.2;
++/// how fast it moves an aim at full lean, in radians a second
++const STEER_AIM: f32 = 0.3;
++/// is the title aiming by the console's turns, set by what knows the title. it stops an aim at an edge but counts all of the
++/// way back, so a console that levels out would throw the aim to the other side. the circle pad moves it and it stays instead
++pub static AIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// what the circle pad has done to the console by now, right and up, not part of a save state, it follows the stick
++struct Steered {
++    /// how far over it's leant, of a full lean
++    lean: [f32; 2],
++    /// how far it's turned for an aim, in radians
++    aim: [f32; 2],
++}
++static STEERED: std::sync::Mutex<Steered> = std::sync::Mutex::new(Steered { lean: [0.0; 2], aim: [0.0; 2] });
 +/// how far up or down the C stick can point the console, short of straight up or down
 +const LOOK_PITCH_LIMIT: f32 = 1.3;
 +/// a little lean on the stick that doesn't turn anything, so a worn stick doesn't drift the view
@@ -246,7 +270,7 @@ index 3dba1ab..ffef6e7 100644
  
  bitflags::bitflags! {
      /// button bits exactly like the hardware reports them
-@@ -95,6 +113,15 @@ pub struct HidState {
+@@ -95,6 +137,15 @@ pub struct HidState {
      pub reset_ticks: [(u64, u64); 4],
      /// how the console was turned a frame ago, for how fast it turns
      pub orientation: Option<Quaternion>,
@@ -262,7 +286,7 @@ index 3dba1ab..ffef6e7 100644
      pub input: InputState,
  }
  
-@@ -133,9 +160,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
+@@ -133,9 +184,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
              buffer.reply(&mut system.memory, 0x0015, &[(14.375f32).to_bits()]);
              true
          }
@@ -278,16 +302,17 @@ index 3dba1ab..ffef6e7 100644
              true
          }
          // GetSoundVolume
-@@ -307,23 +338,64 @@ pub fn update(system: &mut System, input: InputState) {
+@@ -307,23 +362,83 @@ pub fn update(system: &mut System, input: InputState) {
      }
  
      // the sensors report the tilt and how fast it changes, tracked whether they're on or not, titles that turn one on wait for its event
 -    let (gravity, rate) = motion(&mut system.services.hid, input.tilt);
 +    // while a title is reading the motion sensors the C stick turns the console, so a controller's right stick
 +    // (or a handheld's gyro mapped onto it) can aim. titles that use motion don't read the C stick for anything else
++    let mut steer = [0.0; 2];
 +    let hid = &mut system.services.hid;
 +    if hid.gyroscope_users > 0 || hid.accelerometer_users > 0 {
-+        let aim = AIM.lock().map(|aim| *aim).unwrap_or(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2] });
++        let aim = AIM.lock().map(|aim| *aim).unwrap_or(Aim { stick_speed: DEFAULT_STICK_SPEED, device_turn: [0.0; 2], stick_steers: false });
 +        // a curve, so a little lean aims finely and a full one turns fast
 +        let lean = |v: f32| {
 +            let v = if v.abs() < LOOK_DEADZONE { 0.0 } else { v.clamp(-1.0, 1.0) };
@@ -304,10 +329,28 @@ index 3dba1ab..ffef6e7 100644
 +        let up = flip(lean(input.c_stick_y) * speed + aim.device_turn[1], 2);
 +        hid.look[0] = (hid.look[0] + turn * dt) % std::f32::consts::TAU;
 +        hid.look[1] = (hid.look[1] + up * dt).clamp(-LOOK_PITCH_LIMIT, LOOK_PITCH_LIMIT);
++        // only w/ the gyroscope on, so walking about w/ the accelerometer on stays as it was,
++        // and not held like a book, where the touch screen is what counts
++        if aim.stick_steers && hid.gyroscope_users > 0 && !BOOK.load(Ordering::Relaxed) {
++            steer = [input.circle_x, input.circle_y].map(|v| if v.abs() < LOOK_DEADZONE { 0.0 } else { v.clamp(-1.0, 1.0) });
++        }
++    }
++    let aiming = AIMING.load(Ordering::Relaxed);
++    let mut aimed = [0.0; 2];
++    if let Ok(mut steered) = STEERED.lock() {
++        for axis in 0..2 {
++            let to = if aiming { 0.0 } else { steer[axis] };
++            steered.lean[axis] += (to - steered.lean[axis]).clamp(-STEER_STEP, STEER_STEP);
++            let push = if aiming { steer[axis] * STEER_AIM / SAMPLE_RATE } else { -steered.aim[axis].clamp(-0.1, 0.1) };
++            steered.aim[axis] = (steered.aim[axis] + push).clamp(-1.0, 1.0);
++        }
++        (steer, aimed) = (steered.lean, steered.aim);
 +    }
 +    let [yaw, pitch] = hid.look;
-+    let tilt = [input.tilt[0], input.tilt[1] - pitch];
-+    let (gravity, rate) = motion(&mut system.services.hid, tilt, yaw, BOOK.load(Ordering::Relaxed));
++    // a turn to the right is a negative yaw, Dream Team's Slingsniper aims right w/ it
++    let turn = -steer[0] * STEER_TURN - aimed[0];
++    let tilt = [input.tilt[0] + steer[0] * STEER_ROLL, input.tilt[1] - pitch + steer[1] * STEER_TIP + aimed[1]];
++    let (gravity, rate) = motion_steered(&mut system.services.hid, tilt, turn, yaw, BOOK.load(Ordering::Relaxed));
      let accelerometer = gravity.map(|g| (g * ONE_G).round().clamp(-32768.0, 32767.0) as i16);
 +    // a real gyroscope is never quite still, its readings wobble a unit or so. some titles turn a reading into an axis
 +    // to rotate about and stop on one that's exactly zero, so the samples wobble by one unit, back and forth so it
@@ -354,7 +397,7 @@ index 3dba1ab..ffef6e7 100644
          if let Some(&event) = objects.get(3) {
              system.kernel.signal_event(event);
          }
-@@ -352,34 +424,81 @@ fn rotate(q: Quaternion, [x, y, z]: [f32; 3]) -> [f32; 3] {
+@@ -352,34 +467,88 @@ fn rotate(q: Quaternion, [x, y, z]: [f32; 3]) -> [f32; 3] {
      [x, y, z]
  }
  
@@ -370,12 +413,21 @@ index 3dba1ab..ffef6e7 100644
  /// the console turns about the axis across the tilt's direction and lies upright w/ gravity down its y axis,
  /// like Citra's motion emulation, which titles were tried w/
 -fn motion(hid: &mut HidState, [x, y]: [f32; 2]) -> ([f32; 3], [f32; 3]) {
-+fn motion(hid: &mut HidState, [x, y]: [f32; 2], yaw: f32, book: bool) -> ([f32; 3], [f32; 3]) {
-     let angle = x.hypot(y);
+-    let angle = x.hypot(y);
 -    let q = if angle > 0.0 {
++#[cfg(test)]
++fn motion(hid: &mut HidState, tilt: [f32; 2], yaw: f32, book: bool) -> ([f32; 3], [f32; 3]) {
++    motion_steered(hid, tilt, 0.0, yaw, book)
++}
++
++/// motion w/ the tilt turning the console some too, all of it about one axis, like a steering wheel that isn't upright.
++/// one after the other would have the turn tip the console up or down on the way
++fn motion_steered(hid: &mut HidState, [x, y]: [f32; 2], turn: f32, yaw: f32, book: bool) -> ([f32; 3], [f32; 3]) {
++    let angle = x.hypot(y).hypot(turn);
 +    let tilt = if angle > 0.0 {
          let (sin, cos) = (angle / 2.0).sin_cos();
-         [cos, -y / angle * sin, 0.0, x / angle * sin]
+-        [cos, -y / angle * sin, 0.0, x / angle * sin]
++        [cos, -y / angle * sin, turn / angle * sin, x / angle * sin]
      } else {
          [1.0, 0.0, 0.0, 0.0]
      };
@@ -443,7 +495,7 @@ index 3dba1ab..ffef6e7 100644
              put16(system, at + i as u32 * 2, *value as u16);
          }
      }
-@@ -397,23 +516,44 @@ mod tests {
+@@ -397,23 +566,44 @@ mod tests {
      #[test]
      fn untilted_the_console_reads_upright_and_still() {
          let mut hid = HidState::default();
@@ -493,7 +545,7 @@ index 3dba1ab..ffef6e7 100644
          assert!(close(gravity, [0.0, 0.0, -1.0]) || close(gravity, [0.0, 0.0, 1.0]), "{gravity:?}");
      }
  
-@@ -421,12 +561,32 @@ mod tests {
+@@ -421,12 +611,32 @@ mod tests {
      #[test]
      fn tilting_turns_as_fast_as_the_tilt_changes() {
          let mut hid = HidState::default();
@@ -2679,7 +2731,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..79b44bd 100644
+index 301e984..b18f998 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -2812,7 +2864,7 @@ index 301e984..79b44bd 100644
          resize_after_full_screen: false,
      };
  
-@@ -320,12 +405,250 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -320,12 +405,254 @@ fn paint_test_pattern(config: Config) -> System {
  }
  
  fn run_headless(system: &mut System, frames: u64) {
@@ -2836,6 +2888,10 @@ index 301e984..79b44bd 100644
 +    let script = std::env::var_os("ZAKURO_SCRIPT").map(|path| headless_script(Path::new(&path))).unwrap_or_default();
 +    // ZAKURO_FAST_TEXT=1 presses A while people talk on the field, as the menu's fast text does
 +    let fast_text = std::env::var_os("ZAKURO_FAST_TEXT").is_some();
++    // the circle pad steers titles that tilt, as the setting's default does, ZAKURO_NO_STEER=1 for not
++    if let Ok(mut aim) = zakuro_core::services::hid::AIM.lock() {
++        aim.stick_steers = std::env::var_os("ZAKURO_NO_STEER").is_none();
++    }
 +    let mut talking = false;
      for _ in 0..frames {
 +        let mut input = zakuro_core::services::hid::InputState::default();
@@ -3063,7 +3119,7 @@ index 301e984..79b44bd 100644
          if outcome != FrameOutcome::Completed {
              break;
          }
-@@ -345,6 +668,45 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -345,6 +672,45 @@ fn run_headless(system: &mut System, frames: u64) {
      }
  }
  
@@ -3109,7 +3165,7 @@ index 301e984..79b44bd 100644
  /// a game being played
  struct Running {
      system: System,
-@@ -394,6 +756,8 @@ struct App {
+@@ -394,6 +760,8 @@ struct App {
      settings: Settings,
      /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
      active: Settings,
@@ -3118,7 +3174,7 @@ index 301e984..79b44bd 100644
      linked: Option<Linked>,
      /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
      overlay: Option<Box<dyn GameOverlay>>,
-@@ -425,6 +789,14 @@ struct App {
+@@ -425,6 +793,14 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -3133,7 +3189,7 @@ index 301e984..79b44bd 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -467,6 +839,18 @@ struct App {
+@@ -467,6 +843,18 @@ struct App {
      wireless_reboot: Option<[u8; 16]>,
      /// the window was maximized when it went full screen, leaving full screen brings that back
      maximized_before_full_screen: bool,
@@ -3152,7 +3208,7 @@ index 301e984..79b44bd 100644
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -515,6 +899,16 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
+@@ -515,6 +903,16 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
      playing && behind && waits && skipped < MAX_SKIPPED
  }
  
@@ -3169,7 +3225,7 @@ index 301e984..79b44bd 100644
  /// what the player is told when the 3D can't be drawn on the GPU
  const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't working on this computer, so it's drawn in software. \
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
-@@ -527,6 +921,9 @@ impl ApplicationHandler for App {
+@@ -527,6 +925,9 @@ impl ApplicationHandler for App {
          }
  
          let size = self.window_size();
@@ -3179,7 +3235,7 @@ index 301e984..79b44bd 100644
          let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-@@ -547,11 +944,12 @@ impl ApplicationHandler for App {
+@@ -547,11 +948,12 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -3193,7 +3249,7 @@ index 301e984..79b44bd 100644
                  self.gui = Some(Gui::new(&window));
                  self.window = Some(window);
                  self.backend = Some(backend);
-@@ -614,6 +1012,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +1016,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -3223,7 +3279,7 @@ index 301e984..79b44bd 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -701,9 +1122,19 @@ impl App {
+@@ -701,9 +1126,19 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -3243,7 +3299,7 @@ index 301e984..79b44bd 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +1155,10 @@ impl App {
+@@ -724,6 +1159,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -3254,7 +3310,7 @@ index 301e984..79b44bd 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1188,8 @@ impl App {
+@@ -753,6 +1192,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -3263,7 +3319,7 @@ index 301e984..79b44bd 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1247,7 @@ impl App {
+@@ -810,6 +1251,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -3271,7 +3327,7 @@ index 301e984..79b44bd 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1260,7 @@ impl App {
+@@ -822,6 +1264,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3279,7 +3335,7 @@ index 301e984..79b44bd 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1302,10 @@ impl App {
+@@ -863,6 +1306,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -3290,7 +3346,7 @@ index 301e984..79b44bd 100644
                  _ => {}
              }
          }
-@@ -882,12 +1325,61 @@ impl App {
+@@ -882,12 +1329,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -3352,7 +3408,7 @@ index 301e984..79b44bd 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1387,17 @@ impl App {
+@@ -895,6 +1391,17 @@ impl App {
          }
      }
  
@@ -3370,7 +3426,7 @@ index 301e984..79b44bd 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1407,10 @@ impl App {
+@@ -904,7 +1411,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -3382,7 +3438,7 @@ index 301e984..79b44bd 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1421,23 @@ impl App {
+@@ -915,12 +1425,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -3407,7 +3463,7 @@ index 301e984..79b44bd 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1486,7 @@ impl App {
+@@ -969,6 +1490,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3415,7 +3471,7 @@ index 301e984..79b44bd 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1554,12 @@ impl App {
+@@ -1036,6 +1558,12 @@ impl App {
          }
      }
  
@@ -3428,7 +3484,7 @@ index 301e984..79b44bd 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1043,14 +1567,21 @@ impl App {
+@@ -1043,14 +1571,21 @@ impl App {
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
              backend.set_stereo(self.active.stereo());
          }
@@ -3451,7 +3507,7 @@ index 301e984..79b44bd 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1884,15 @@ impl App {
+@@ -1353,11 +1888,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -3470,7 +3526,7 @@ index 301e984..79b44bd 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1920,7 @@ impl App {
+@@ -1385,7 +1924,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -3479,7 +3535,7 @@ index 301e984..79b44bd 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1959,12 @@ impl App {
+@@ -1424,7 +1963,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -3493,7 +3549,7 @@ index 301e984..79b44bd 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1983,99 @@ impl App {
+@@ -1443,19 +1987,103 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -3562,7 +3618,11 @@ index 301e984..79b44bd 100644
 +            [0.0; 2]
 +        };
 +        if let Ok(mut aim) = zakuro_core::services::hid::AIM.lock() {
-+            *aim = zakuro_core::services::hid::Aim { stick_speed: self.active.stick_aim_speed, device_turn };
++            *aim = zakuro_core::services::hid::Aim {
++                stick_speed: self.active.stick_aim_speed,
++                device_turn,
++                stick_steers: self.active.stick_steers,
++            };
 +        }
          if let Some(recorder) = &mut game.recorder {
              recorder.record(input);
@@ -3594,7 +3654,7 @@ index 301e984..79b44bd 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2231,11 @@ impl App {
+@@ -1611,6 +2239,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3606,7 +3666,7 @@ index 301e984..79b44bd 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2247,8 @@ impl App {
+@@ -1622,6 +2255,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -3615,7 +3675,7 @@ index 301e984..79b44bd 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2262,22 @@ impl App {
+@@ -1635,17 +2270,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3640,7 +3700,7 @@ index 301e984..79b44bd 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2290,268 @@ impl App {
+@@ -1658,6 +2298,268 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -3909,7 +3969,7 @@ index 301e984..79b44bd 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2577,7 @@ impl App {
+@@ -1683,6 +2585,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -3917,7 +3977,7 @@ index 301e984..79b44bd 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2596,7 @@ impl App {
+@@ -1701,6 +2604,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -3925,7 +3985,7 @@ index 301e984..79b44bd 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2621,9 @@ impl App {
+@@ -1725,6 +2629,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -3936,7 +3996,7 @@ index 301e984..79b44bd 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..23b6c33 100644
+index d3478f8..8967e3d 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -728,8 +728,19 @@ impl Menus {
@@ -3959,7 +4019,7 @@ index d3478f8..23b6c33 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -823,6 +834,23 @@ impl Menus {
+@@ -823,6 +834,24 @@ impl Menus {
                  }
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
@@ -3967,6 +4027,7 @@ index d3478f8..23b6c33 100644
 +                ui.heading("Aiming");
 +                ui.label(RichText::new("For games that aim by turning the console, like Face Raiders. F7 flips which way the turns go.").weak());
 +                ui.add(egui::Slider::new(&mut settings.stick_aim_speed, 60.0..=720.0).text("Right stick turn speed (degrees a second)"));
++                ui.checkbox(&mut settings.stick_steers, "Steer with the control stick in attacks where you tilt the 3DS");
 +                ui.checkbox(&mut settings.device_gyro, "Aim by turning the handheld itself (its gyroscope)");
 +                ui.add_enabled(
 +                    settings.device_gyro,
@@ -3983,7 +4044,7 @@ index d3478f8..23b6c33 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-@@ -883,6 +911,7 @@ impl Menus {
+@@ -883,6 +912,7 @@ impl Menus {
                  own(ui, &mut game.layout, &general.layout, screens);
                  own(ui, &mut game.orientation, &general.orientation, rotation);
                  own(ui, &mut game.filter, &general.filter, filter);
@@ -3991,7 +4052,7 @@ index d3478f8..23b6c33 100644
                  own(ui, &mut game.integer_scale, &general.integer_scale, integer_scale);
                  own(ui, &mut game.top_shape, &general.top_shape, top_shape);
                  own(ui, &mut game.stereo, &general.stereo, stereo_3d);
-@@ -1070,7 +1099,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1070,7 +1100,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
              }
          })
          .response
@@ -4007,10 +4068,10 @@ index d3478f8..23b6c33 100644
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 new file mode 100644
-index 0000000..ceacaf7
+index 0000000..2f563ae
 --- /dev/null
 +++ b/crates/zakuro/src/pad_panel.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,469 @@
 +//! the controller's own menu over the game, X held half a second opens it during gameplay:
 +//! a Cheats tab, codes tested on this game, and a Debug tab of test spots to save and go back to,
 +//! LB and RB go from one tab to the other, the d-pad moves, A picks, B or X closes
@@ -4129,6 +4190,8 @@ index 0000000..ceacaf7
 +    let book = system.cro.modules.iter().any(|module| module.name == "HugeBattle");
 +    zakuro_core::services::hid::BOOK.store(book, std::sync::atomic::Ordering::Relaxed);
 +    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
++    let aiming = program_id == DREAM_TEAM_EU && system.config.update.is_some() && special_attack(system) == Some(SLINGSNIPER);
++    zakuro_core::services::hid::AIMING.store(aiming, std::sync::atomic::Ordering::Relaxed);
 +    let known = known(program_id, system.config.update.is_some());
 +    for cheat in &mut system.cheats {
 +        if known.iter().any(|known| known.battle_only && known.name == cheat.name) {
@@ -4142,6 +4205,25 @@ index 0000000..ceacaf7
 +    let mut bytes = [0u8; 4];
 +    system.memory.read_bytes(addr, &mut bytes);
 +    u32::from_le_bytes(bytes)
++}
++
++/// Dream Team's battle system, in the 1.1 update, there in battles and where the special attacks are practiced
++const BATTLE_SYSTEM: u32 = 0x006C_E970;
++/// where it keeps the special attack under way, 0xB000 and up are the Bros. Attacks', 0xC000 and up the Luiginary ones'
++const BATTLE_ATTACK: u32 = 0x19_DF02;
++/// the one that aims a crosshair by turning the console
++const SLINGSNIPER: u16 = 0xB006;
++
++/// Dream Team's special attack under way
++fn special_attack(system: &mut System) -> Option<u16> {
++    let battle = word(system, BATTLE_SYSTEM);
++    // no battle, no battle system, the heap starts here
++    if battle < 0x0800_0000 {
++        return None;
++    }
++    let mut bytes = [0u8; 2];
++    system.memory.read_bytes(battle + BATTLE_ATTACK, &mut bytes);
++    Some(u16::from_le_bytes(bytes))
 +}
 +
 +/// Dream Team's field system, FieldSystem::_Sys, the real or dream world's while one's loaded
@@ -4859,7 +4941,7 @@ index 6d8b6b7..1e91e6e 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..d640571 100644
+index 5f8d429..a3495e7 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -129,6 +129,22 @@ impl Filter {
@@ -4911,12 +4993,14 @@ index 5f8d429..d640571 100644
      /// only scale the screens by whole numbers, leaving a border
      pub integer_scale: bool,
      /// how wide the top screen shows
-@@ -583,6 +604,28 @@ pub struct Settings {
+@@ -583,6 +604,30 @@ pub struct Settings {
      /// what the console's mic hears
      #[serde(deserialize_with = "or_default")]
      pub microphone: MicrophoneSource,
 +    /// how fast the right stick turns the console at full lean, in degrees a second, for games that aim by turning it
 +    pub stick_aim_speed: f32,
++    /// the control stick tilts the console while it's held over, for games that steer by tilting it
++    pub stick_steers: bool,
 +    /// the computer's own gyroscope turns the console too, a handheld PC's like the ROG Ally's
 +    pub device_gyro: bool,
 +    /// how much the console turns for each degree the computer does
@@ -4940,7 +5024,7 @@ index 5f8d429..d640571 100644
      /// the name the player goes by in rooms, the console's own too
      pub nickname: String,
      /// the number that tells this console apart over local wireless, made once
-@@ -608,6 +651,10 @@ impl Default for Settings {
+@@ -608,6 +653,10 @@ impl Default for Settings {
              layout: Screens::Stacked,
              orientation: Orientation::North,
              filter: Filter::Smooth,
@@ -4951,11 +5035,12 @@ index 5f8d429..d640571 100644
              integer_scale: false,
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
-@@ -625,6 +672,15 @@ impl Default for Settings {
+@@ -625,6 +674,16 @@ impl Default for Settings {
              camera: CameraSource::Webcam,
              camera_picture: None,
              microphone: MicrophoneSource::Nothing,
 +            stick_aim_speed: zakuro_core::services::hid::DEFAULT_STICK_SPEED,
++            stick_steers: true,
 +            device_gyro: true,
 +            device_gyro_sensitivity: 3.0,
 +            invert_stick_x: false,
@@ -4967,7 +5052,7 @@ index 5f8d429..d640571 100644
              nickname: String::new(),
              console_id: 0,
              room_address: String::new(),
-@@ -656,12 +712,14 @@ impl GameSettings {
+@@ -656,12 +715,14 @@ impl GameSettings {
          settings.layout = self.layout.unwrap_or(settings.layout);
          settings.orientation = self.orientation.unwrap_or(settings.orientation);
          settings.filter = self.filter.unwrap_or(settings.filter);
@@ -4982,7 +5067,7 @@ index 5f8d429..d640571 100644
      }
  }
  
-@@ -702,7 +760,10 @@ impl Settings {
+@@ -702,7 +763,10 @@ impl Settings {
      /// the saved settings, or the defaults when there are none
      pub fn load() -> Settings {
          let Some(path) = path() else { return Settings::default() };
@@ -4994,7 +5079,7 @@ index 5f8d429..d640571 100644
              Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
-@@ -732,6 +793,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+@@ -732,6 +796,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
      std::fs::write(path, text)
  }
  
@@ -5004,7 +5089,7 @@ index 5f8d429..d640571 100644
  /// the system's place for a program's settings
  fn path() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-@@ -742,7 +806,7 @@ fn path() -> Option<PathBuf> {
+@@ -742,7 +809,7 @@ fn path() -> Option<PathBuf> {
      } else {
          var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
      };

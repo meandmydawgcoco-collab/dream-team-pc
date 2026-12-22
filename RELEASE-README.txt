@@ -14,6 +14,7 @@ This zip contains NO game files. You need your own decrypted copy of the game
 Controls: your controller works like the 3DS's buttons.
   Right stick click .......... both screens side by side (click again to go back)
   Right stick held in ........ bottom screen off / on
+  Left stick ................. steers the special attacks where you tilt the 3DS
   Right stick ................ turns the 3DS in moves that ask for it (F7 flips it)
   X held, while playing ...... cheats, display, test spots, save states (LB/RB tabs)
   Esc or the Home button ..... Zakuro's menu

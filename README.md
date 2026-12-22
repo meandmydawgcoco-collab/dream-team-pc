@@ -109,6 +109,7 @@ Your controller works like the 3DS's buttons. On top of that:
 | Input | Does |
 |---|---|
 | Right stick click | Both screens side by side, click again to go back |
+| Control stick (left stick), in special attacks where you tilt the 3DS | Tilts the 3DS that way, let go and it levels out. In Slingsniper it moves the crosshair. Esc > Aiming turns it off |
 | Right stick, in moves that ask you to turn the 3DS | Turns the 3DS. **F7** flips its directions if they feel the wrong way round |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
 | X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
