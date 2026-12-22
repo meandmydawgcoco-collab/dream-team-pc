@@ -109,7 +109,7 @@ Your controller works like the 3DS's buttons. On top of that:
 | Input | Does |
 |---|---|
 | Right stick click | Both screens side by side, click again to go back |
-| Control stick (left stick), in special attacks where you tilt the 3DS | Tilts the 3DS that way, let go and it levels out. In Slingsniper it moves the crosshair. Esc > Aiming turns it off |
+| Control stick (left stick), in special attacks where you tilt the 3DS | Tilts the 3DS that way, let go and it levels out. In Slingsniper it moves the crosshair: tap for fine aim, hold to speed up. Esc > Aiming has a sensitivity slider for Slingsniper and Star Rocket, and turns it off |
 | Right stick, in moves that ask you to turn the 3DS | Turns the 3DS. **F7** flips its directions if they feel the wrong way round |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
 | X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
@@ -166,7 +166,8 @@ setting), **A** picks, **B** closes. The game ignores the controller while it's 
 
 - **Cheats**: game speed (1x, 2x or 4x, no sound while faster), fast text (presses A for you and
   runs at 4x while people talk or subtitles show, picking the first answer to questions), 999,999 coins, all items, beans and gear at 99, max stats for Mario and Luigi,
-  infinite mushrooms in battle, and instant battle wins (not the final boss). The battle ones wait
+  infinite mushrooms in battle, infinite HP for Luigi in giant battles, and instant battle wins
+  (not the final boss). The battle ones wait
   until a battle starts, so they never write into the field's memory. They're for the EU game with
   its 1.1 update; on other versions the tab only lists cheats from your own Citra cheat file.
 - **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
