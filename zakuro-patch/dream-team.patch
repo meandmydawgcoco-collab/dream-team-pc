@@ -4210,10 +4210,10 @@ index d3478f8..101c760 100644
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 new file mode 100644
-index 0000000..3d86645
+index 0000000..1d767cf
 --- /dev/null
 +++ b/crates/zakuro/src/pad_panel.rs
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,512 @@
 +//! the controller's own menu over the game, X held half a second opens it during gameplay:
 +//! a Cheats tab, codes tested on this game, and a Debug tab of test spots to save and go back to,
 +//! LB and RB go from one tab to the other, the d-pad moves, A picks, B or X closes
@@ -4289,15 +4289,19 @@ index 0000000..3d86645
 +        only_in: BATTLES,
 +        code: "D3000000 1485D110\nC0000000 00000064\n20000000 00000000\nDC000000 00000294\nD1000000 00000000\nD2000000 00000000",
 +    },
-+    // found here: the giant battle's own HP, a float up to 100, two pointers away. it's only written
-+    // where the HP is one, over 0 and under full, w/ the 100 beside it
++    // found here: the giant battle's own HP, floats up to 100, two pointers away: the boss's at 2E44, Luigi's at 2E48
++    // and at 2E4C what the boss's bar shows, which follows its HP down. Luigi's is only written where all of them can be HP
 +    Known {
 +        name: "Infinite HP in Giant Battles",
 +        note: "Giant Luigi's health fills back up after every hit. Works in giant battles only.",
 +        only_in: GIANT_BATTLES,
-+        code: "D3000000 006CF9F0\n60000000 00000000\nB0000000 00000000\n600001E4 00000000\nB00001E4 00000000\n50002E4C 42C80000\n40002E48 00000000\n30002E48 42C80000\n00002E48 42C80000\nD2000000 00000000",
++        code: "D3000000 006CF9F0\n60000000 00000000\nB0000000 00000000\n600001E4 00000000\nB00001E4 00000000\n40002E4C 00000000\n30002E4C 42C80001\n30002E44 42C80001\n40002E48 00000000\n30002E48 42C80000\n00002E48 42C80000\nD2000000 00000000",
 +    },
 +];
++
++/// v0.5.5's code for the giant battles' HP, it took the boss's bar for the full HP and so stopped at the first hit on the boss,
++/// the cheat files that have it get the new one
++const OLD_GIANT_HP: &str = "D3000000 006CF9F0\n60000000 00000000\nB0000000 00000000\n600001E4 00000000\nB00001E4 00000000\n50002E4C 42C80000\n40002E48 00000000\n30002E48 42C80000\n00002E48 42C80000\nD2000000 00000000";
 +
 +/// the cheats this menu brings for a game, the codes fit one version, so only w/ the update they're for
 +pub fn known(program_id: u64, updated: bool) -> &'static [Known] {
@@ -4308,9 +4312,15 @@ index 0000000..3d86645
 +pub fn add_known(system: &mut System) {
 +    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
 +    for known in known(program_id, system.config.update.is_some()) {
-+        if !system.cheats.iter().any(|cheat| cheat.name == known.name) {
-+            let lines = known.code.lines().map(str::to_owned).collect();
-+            system.cheats.push(zakuro_core::cheats::Cheat::new(known.name, lines, vec![known.note.to_owned()]));
++        let lines = known.code.lines().map(str::to_owned).collect();
++        let mut brought = zakuro_core::cheats::Cheat::new(known.name, lines, vec![known.note.to_owned()]);
++        match system.cheats.iter_mut().find(|cheat| cheat.name == known.name) {
++            Some(cheat) if cheat.lines().iter().map(String::as_str).eq(OLD_GIANT_HP.lines()) => {
++                brought.enabled = cheat.enabled;
++                *cheat = brought;
++            }
++            Some(_) => {}
++            None => system.cheats.push(brought),
 +        }
 +    }
 +    // out of battle from the first frame
