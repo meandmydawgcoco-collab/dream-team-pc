@@ -2239,10 +2239,10 @@ index 8716500..79dad96 100644
      let raw = raw & 0x00FF_FFFF;
 diff --git a/crates/zakuro-gpu/src/widescreen.rs b/crates/zakuro-gpu/src/widescreen.rs
 new file mode 100644
-index 0000000..1c8afc4
+index 0000000..a9f2456
 --- /dev/null
 +++ b/crates/zakuro-gpu/src/widescreen.rs
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,274 @@
 +//! widescreen for games that never had it: the top screen's 3D drawn wider, so a 16:9 top screen shows more of the
 +//! scene instead of stretching it
 +//!
@@ -2302,6 +2302,11 @@ index 0000000..1c8afc4
 +    (x * x + y * y + z * z).sqrt()
 +}
 +
++/// do these two rows, of these lengths, point the same way or the opposite one
++fn parallel(a: Vec4, b: Vec4, lengths: f32) -> bool {
++    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).abs() > 0.999 * lengths
++}
++
 +/// widens every perspective projection in the uniforms, giving back how many it changed. none while it's off
 +pub fn widen(uniforms: &mut [Vec4; FLOAT_UNIFORMS]) -> usize {
 +    let Some(aspect) = aspect() else { return 0 };
@@ -2313,7 +2318,9 @@ index 0000000..1c8afc4
 +        let rows = [uniforms[i], uniforms[i + 1], uniforms[i + 2], uniforms[i + 3]];
 +        let (a, b, depth, w) = (length(rows[0]), length(rows[1]), length(rows[2]), length(rows[3]));
 +        // a perspective's last row reaches into x, y or z, and its depth row's there too
-+        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 {
++        // and both go by the distance from the camera, so they point the same way. rows of model matrices next to each
++        // other can have the lengths too, by chance, but not that
++        if w > 1e-4 && depth > 1e-4 && a > 1e-4 && b > 1e-4 && parallel(rows[2], rows[3], depth * w) {
 +            let (across, ratio) = if a < b { (i, a / b) } else { (i + 1, b / a) };
 +            if (ratio - expected).abs() < TOLERANCE {
 +                uniforms[across] = uniforms[across].map(|v| v * squeeze);
