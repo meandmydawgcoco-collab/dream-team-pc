@@ -1966,7 +1966,7 @@ index 057d0e7..5556c3e 100644
          extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
          flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
 diff --git a/crates/zakuro-gpu/src/lib.rs b/crates/zakuro-gpu/src/lib.rs
-index 2b4a1e9..3f5776b 100644
+index 2b4a1e9..8287b4b 100644
 --- a/crates/zakuro-gpu/src/lib.rs
 +++ b/crates/zakuro-gpu/src/lib.rs
 @@ -20,15 +20,19 @@ pub mod shader;
@@ -1998,6 +1998,17 @@ index 2b4a1e9..3f5776b 100644
          let input_width = input_dimensions & 0xFFFF;
          let input_height = input_dimensions >> 16;
  
+@@ -831,8 +836,8 @@ impl Gpu {
+         let _ = (memory, addr, len);
+     }
+ 
+-    /// makes guest memory hold what the host GPU drew of the depth buffers over a range, for the CPU reading there
+-    /// the CPU reads color buffers as memory holds them
++    /// makes guest memory hold what the host GPU drew of the depth buffers and finished screens over a range, for the CPU reading there
++    /// the CPU reads other color buffers as memory holds them
+     pub fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+         #[cfg(feature = "vulkan")]
+         if let Some(hardware) = self.resources.hardware.as_mut() {
 @@ -1087,6 +1092,70 @@ impl Gpu {
      /// kept out of write_internal, where every write paid for the stack a draw needs
      #[inline(never)]
@@ -2137,9 +2148,18 @@ index 97e2f48..a467a8e 100644
  /// what draw reads of memory first (the index buffer and the vertices it names) handed w/ the state shading takes
  /// to another thread, which shades, clips and places them for the real walk's draw
 diff --git a/crates/zakuro-gpu/src/raster/hardware.rs b/crates/zakuro-gpu/src/raster/hardware.rs
-index 617c3c5..c74e4c9 100644
+index 617c3c5..b0caed1 100644
 --- a/crates/zakuro-gpu/src/raster/hardware.rs
 +++ b/crates/zakuro-gpu/src/raster/hardware.rs
+@@ -588,7 +588,7 @@ impl Surface {
+         self.drew((0, self.height));
+     }
+ 
+-    /// has the CPU's reads of the rows drawn ask for them first, till guest memory gets them, draw only does it for depth buffers
++    /// has the CPU's reads of the rows drawn ask for them first, till guest memory gets them, done for depth buffers and finished screens
+     fn guard<M: GpuMemory>(&mut self, memory: &mut M) {
+         let row = self.row_bytes();
+         if let Some((addr, len)) = widen(&mut self.guarded, self.dirty, self.addr, row) {
 @@ -3822,6 +3822,11 @@ impl Hardware {
                              }
                          }
@@ -2163,7 +2183,32 @@ index 617c3c5..c74e4c9 100644
          let cull = match draw.geometry {
              Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
              Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
-@@ -5045,6 +5054,7 @@ impl Hardware {
+@@ -4268,10 +4277,10 @@ impl Hardware {
+         self.sync_where(memory, addr, len, |_| true)
+     }
+ 
+-    /// same over the depth buffers alone, for the CPU reading where a depth buffer was drawn
+-    /// the color buffers there it reads as memory holds them (see draw), even over memory a depth buffer had b4
++    /// same over the depth buffers and the finished screens (the only linear ones) alone, for the CPU reading where one was drawn
++    /// the other color buffers there it reads as memory holds them (see draw), even over memory a depth buffer had b4
+     pub(crate) fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
+-        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)))
++        self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)) || !surface.tiled)
+     }
+ 
+     fn sync_where<M: GpuMemory>(
+@@ -4391,6 +4400,10 @@ impl Hardware {
+             self.surfaces[target].twin_changed();
+         }
+         self.surfaces[target].changed();
++        // a finished screen, which a title can copy w/ the CPU: Superstar Saga breaks it to pieces when a battle starts
++        if !t.output_tiled {
++            self.surfaces[target].guard(memory);
++        }
+         self.surfaces[target].guard_writes(memory);
+         self.overdrawn(target, (0, self.surfaces[target].height), None);
+         self.capture(target)?;
+@@ -5045,6 +5058,7 @@ impl Hardware {
          Ok(Some(crate::GpuScreen {
              view,
              area: [left / width, top / height, (right - left) / width, (bottom - top) / height],
@@ -2803,7 +2848,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..5972ef1 100644
+index 301e984..90f8430 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -2814,13 +2859,14 @@ index 301e984..5972ef1 100644
  mod cli;
  mod gamepad;
  mod gui;
-@@ -15,13 +16,16 @@ mod pro_controller;
+@@ -15,13 +16,17 @@ mod pro_controller;
  mod recompile;
  mod report;
  mod settings;
 +mod pad_panel;
 +mod portable;
 +mod smart_layout;
++mod stick_touch;
  mod zig;
  
  use std::path::{Path, PathBuf};
@@ -2832,7 +2878,7 @@ index 301e984..5972ef1 100644
  use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
  use winit::keyboard::{KeyCode, PhysicalKey};
  use winit::window::{Fullscreen, Window, WindowId};
-@@ -67,7 +71,76 @@ pub fn run(linked: Option<Linked>) {
+@@ -67,7 +72,76 @@ pub fn run(linked: Option<Linked>) {
  
  /// runs the emulator like run does, w/ an overlay over the game
  pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
@@ -2909,7 +2955,7 @@ index 301e984..5972ef1 100644
  
      let options = match cli::parse() {
          Ok(options) => options,
-@@ -121,7 +194,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -121,7 +195,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          window: None,
          audio: None,
          mouse_down: false,
@@ -2922,13 +2968,14 @@ index 301e984..5972ef1 100644
          cursor: (0.0, 0.0),
          last_title_update: Instant::now(),
          next_frame: Instant::now(),
-@@ -143,6 +221,13 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
+@@ -143,6 +222,14 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
          dlp_own: None,
          wireless_reboot: None,
          maximized_before_full_screen: false,
 +        inset: false,
 +        smart: smart_layout::Smart::default(),
 +        smart_next: None,
++        stick_touch: stick_touch::StickTouch::default(),
 +        bottom_off: false,
 +        right_stick_down: None,
 +        pad_panel: pad_panel::PadPanel::default(),
@@ -2936,7 +2983,7 @@ index 301e984..5972ef1 100644
          resize_after_full_screen: false,
      };
  
-@@ -320,12 +405,254 @@ fn paint_test_pattern(config: Config) -> System {
+@@ -320,12 +407,261 @@ fn paint_test_pattern(config: Config) -> System {
  }
  
  fn run_headless(system: &mut System, frames: u64) {
@@ -2966,6 +3013,7 @@ index 301e984..5972ef1 100644
 +        aim.steer_strength = std::env::var("ZAKURO_STEER_STRENGTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
 +    }
 +    let mut talking = false;
++    let mut stick_touch = stick_touch::StickTouch::default();
      for _ in 0..frames {
 +        let mut input = zakuro_core::services::hid::InputState::default();
 +        if fast_text {
@@ -2986,6 +3034,12 @@ index 301e984..5972ef1 100644
 +            input.circle_y += step.4 .1;
 +            input.c_stick_x += step.5 .0;
 +            input.c_stick_y += step.5 .1;
++        }
++        // the giant battles' picture is turned as the smart layout shows it
++        if zakuro_core::services::hid::BOOK.load(std::sync::atomic::Ordering::Relaxed) && input.touch.is_none() {
++            input.touch = stick_touch.step([input.circle_x, input.circle_y], Orientation::West);
++        } else {
++            stick_touch.lift();
 +        }
 +        system.set_input(input);
          outcome = system.run_frame();
@@ -3191,7 +3245,7 @@ index 301e984..5972ef1 100644
          if outcome != FrameOutcome::Completed {
              break;
          }
-@@ -345,6 +672,45 @@ fn run_headless(system: &mut System, frames: u64) {
+@@ -345,6 +681,45 @@ fn run_headless(system: &mut System, frames: u64) {
      }
  }
  
@@ -3237,7 +3291,7 @@ index 301e984..5972ef1 100644
  /// a game being played
  struct Running {
      system: System,
-@@ -394,6 +760,8 @@ struct App {
+@@ -394,6 +769,8 @@ struct App {
      settings: Settings,
      /// the settings in force, what the running game has of its own over the general ones, which is all there is w/o a game
      active: Settings,
@@ -3246,7 +3300,7 @@ index 301e984..5972ef1 100644
      linked: Option<Linked>,
      /// what the program built on Zakuro shows over the game, and the line it keeps in the corner now
      overlay: Option<Box<dyn GameOverlay>>,
-@@ -425,6 +793,14 @@ struct App {
+@@ -425,6 +802,14 @@ struct App {
      top_shape: settings::TopShape,
      /// the left button is down, and where the pointer is, in window pixels
      mouse_down: bool,
@@ -3261,7 +3315,7 @@ index 301e984..5972ef1 100644
      /// where the pointer was when the right button went down, it tilts the console while held
      tilting_from: Option<(f32, f32)>,
      cursor: (f32, f32),
-@@ -467,6 +843,18 @@ struct App {
+@@ -467,6 +852,20 @@ struct App {
      wireless_reboot: Option<[u8; 16]>,
      /// the window was maximized when it went full screen, leaving full screen brings that back
      maximized_before_full_screen: bool,
@@ -3270,6 +3324,8 @@ index 301e984..5972ef1 100644
 +    /// the smart layout's view, and one to put to use after the frame
 +    smart: smart_layout::Smart,
 +    smart_next: Option<smart_layout::View>,
++    /// the control stick's finger on the touch screen, see stick_swipes in the settings
++    stick_touch: stick_touch::StickTouch,
 +    /// the smart layout's bottom screen turned off, by holding the right stick in, and when it went down
 +    bottom_off: bool,
 +    right_stick_down: Option<Instant>,
@@ -3280,7 +3336,7 @@ index 301e984..5972ef1 100644
      /// the layout or the scale changed while the window was full screen, which kept its size,
      /// so leaving full screen fits the window to them
      resize_after_full_screen: bool,
-@@ -515,6 +903,16 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
+@@ -515,6 +914,16 @@ fn skips_showing(playing: bool, behind: bool, waits: bool, skipped: u32) -> bool
      playing && behind && waits && skipped < MAX_SKIPPED
  }
  
@@ -3297,7 +3353,7 @@ index 301e984..5972ef1 100644
  /// what the player is told when the 3D can't be drawn on the GPU
  const GPU_FALLBACK: &str = "The 3D can't be drawn on the GPU, as Vulkan isn't working on this computer, so it's drawn in software. \
  Games run much slower that way, and texture packs are left out. Updating the graphics driver usually fixes it; the log says \
-@@ -527,6 +925,9 @@ impl ApplicationHandler for App {
+@@ -527,6 +936,9 @@ impl ApplicationHandler for App {
          }
  
          let size = self.window_size();
@@ -3307,7 +3363,7 @@ index 301e984..5972ef1 100644
          let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
          if let Some((x, y)) = self.options.at {
              attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
-@@ -547,11 +948,12 @@ impl ApplicationHandler for App {
+@@ -547,11 +959,12 @@ impl ApplicationHandler for App {
          match backend {
              Ok((window, mut backend)) => {
                  log::info!("presenting with the {} backend", backend.name());
@@ -3321,7 +3377,7 @@ index 301e984..5972ef1 100644
                  self.gui = Some(Gui::new(&window));
                  self.window = Some(window);
                  self.backend = Some(backend);
-@@ -614,6 +1016,29 @@ impl ApplicationHandler for App {
+@@ -614,6 +1027,29 @@ impl ApplicationHandler for App {
                  self.touch();
                  self.tilt();
              }
@@ -3351,7 +3407,7 @@ index 301e984..5972ef1 100644
              WindowEvent::RedrawRequested => self.step(event_loop),
              _ => {}
          }
-@@ -701,9 +1126,19 @@ impl App {
+@@ -701,9 +1137,19 @@ impl App {
          let known = self.library.games.iter().find(|game| game.path == path && game.problem.is_none()).map(|game| game.program_id);
          let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
          self.active = self.settings.for_game(program_id);
@@ -3371,7 +3427,7 @@ index 301e984..5972ef1 100644
          }
          self.apply_layout();
          started
-@@ -724,6 +1159,10 @@ impl App {
+@@ -724,6 +1170,10 @@ impl App {
              config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
              config.dlp_child = dlp_child.map(|child| child.path);
          }
@@ -3382,7 +3438,7 @@ index 301e984..5972ef1 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1192,8 @@ impl App {
+@@ -753,6 +1203,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -3391,7 +3447,7 @@ index 301e984..5972ef1 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1251,7 @@ impl App {
+@@ -810,6 +1262,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -3399,7 +3455,7 @@ index 301e984..5972ef1 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1264,7 @@ impl App {
+@@ -822,6 +1275,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3407,7 +3463,7 @@ index 301e984..5972ef1 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1306,10 @@ impl App {
+@@ -863,6 +1317,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -3418,7 +3474,7 @@ index 301e984..5972ef1 100644
                  _ => {}
              }
          }
-@@ -882,12 +1329,61 @@ impl App {
+@@ -882,12 +1340,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -3480,7 +3536,7 @@ index 301e984..5972ef1 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1391,17 @@ impl App {
+@@ -895,6 +1402,17 @@ impl App {
          }
      }
  
@@ -3498,7 +3554,7 @@ index 301e984..5972ef1 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1411,10 @@ impl App {
+@@ -904,7 +1422,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -3510,7 +3566,7 @@ index 301e984..5972ef1 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1425,23 @@ impl App {
+@@ -915,12 +1436,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -3535,7 +3591,7 @@ index 301e984..5972ef1 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1490,7 @@ impl App {
+@@ -969,6 +1501,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3543,7 +3599,7 @@ index 301e984..5972ef1 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1558,12 @@ impl App {
+@@ -1036,6 +1569,12 @@ impl App {
          }
      }
  
@@ -3556,7 +3612,7 @@ index 301e984..5972ef1 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1043,14 +1571,21 @@ impl App {
+@@ -1043,14 +1582,21 @@ impl App {
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
              backend.set_stereo(self.active.stereo());
          }
@@ -3579,7 +3635,7 @@ index 301e984..5972ef1 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1888,15 @@ impl App {
+@@ -1353,11 +1899,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -3598,7 +3654,7 @@ index 301e984..5972ef1 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1924,7 @@ impl App {
+@@ -1385,7 +1935,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -3607,7 +3663,7 @@ index 301e984..5972ef1 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1963,12 @@ impl App {
+@@ -1424,7 +1974,12 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -3621,7 +3677,7 @@ index 301e984..5972ef1 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +1987,104 @@ impl App {
+@@ -1443,19 +1998,112 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -3664,6 +3720,7 @@ index 301e984..5972ef1 100644
 +    }
 +
 +    fn emulate_frame(&mut self) {
++        let turned = self.shown_orientation();
          let Some(game) = &mut self.game else { return };
 -        let input = match &mut game.replay {
 +        let mut input = match &mut game.replay {
@@ -3697,6 +3754,13 @@ index 301e984..5972ef1 100644
 +                steer_strength: self.active.steer_strength,
 +            };
 +        }
++        // the giant battles are played on the touch screen, w/o a finger on it the stick can be one
++        let book = zakuro_core::services::hid::BOOK.load(std::sync::atomic::Ordering::Relaxed);
++        if self.active.stick_swipes && book && input.touch.is_none() {
++            input.touch = self.stick_touch.step([input.circle_x, input.circle_y], turned);
++        } else {
++            self.stick_touch.lift();
++        }
          if let Some(recorder) = &mut game.recorder {
              recorder.record(input);
          }
@@ -3727,7 +3791,7 @@ index 301e984..5972ef1 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2240,11 @@ impl App {
+@@ -1611,6 +2259,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3739,7 +3803,7 @@ index 301e984..5972ef1 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2256,8 @@ impl App {
+@@ -1622,6 +2275,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -3748,7 +3812,7 @@ index 301e984..5972ef1 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2271,22 @@ impl App {
+@@ -1635,17 +2290,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3773,7 +3837,7 @@ index 301e984..5972ef1 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2299,268 @@ impl App {
+@@ -1658,6 +2318,268 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -4042,7 +4106,7 @@ index 301e984..5972ef1 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2586,7 @@ impl App {
+@@ -1683,6 +2605,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -4050,7 +4114,7 @@ index 301e984..5972ef1 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2605,7 @@ impl App {
+@@ -1701,6 +2624,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -4058,7 +4122,7 @@ index 301e984..5972ef1 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2630,9 @@ impl App {
+@@ -1725,6 +2649,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -4069,7 +4133,7 @@ index 301e984..5972ef1 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..11079e0 100644
+index d3478f8..101c760 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
 @@ -728,8 +728,19 @@ impl Menus {
@@ -4092,7 +4156,7 @@ index d3478f8..11079e0 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -823,6 +834,28 @@ impl Menus {
+@@ -823,6 +834,29 @@ impl Menus {
                  }
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
@@ -4105,6 +4169,7 @@ index d3478f8..11079e0 100644
 +                    settings.stick_steers,
 +                    egui::Slider::new(&mut settings.steer_strength, 0.25..=3.0).text("Slingsniper and Star Rocket sensitivity"),
 +                );
++                ui.checkbox(&mut settings.stick_swipes, "Giant battles: slide on the touch screen with the control stick");
 +                ui.checkbox(&mut settings.device_gyro, "Aim by turning the handheld itself (its gyroscope)");
 +                ui.add_enabled(
 +                    settings.device_gyro,
@@ -4121,7 +4186,7 @@ index d3478f8..11079e0 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-@@ -883,6 +916,7 @@ impl Menus {
+@@ -883,6 +917,7 @@ impl Menus {
                  own(ui, &mut game.layout, &general.layout, screens);
                  own(ui, &mut game.orientation, &general.orientation, rotation);
                  own(ui, &mut game.filter, &general.filter, filter);
@@ -4129,7 +4194,7 @@ index d3478f8..11079e0 100644
                  own(ui, &mut game.integer_scale, &general.integer_scale, integer_scale);
                  own(ui, &mut game.top_shape, &general.top_shape, top_shape);
                  own(ui, &mut game.stereo, &general.stereo, stereo_3d);
-@@ -1070,7 +1104,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1070,7 +1105,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
              }
          })
          .response
@@ -5051,7 +5116,7 @@ index 6d8b6b7..1e91e6e 100644
  #[allow(clippy::too_many_arguments)]
  fn recompile(
 diff --git a/crates/zakuro/src/settings.rs b/crates/zakuro/src/settings.rs
-index 5f8d429..eb2b1f7 100644
+index 5f8d429..dea9fdd 100644
 --- a/crates/zakuro/src/settings.rs
 +++ b/crates/zakuro/src/settings.rs
 @@ -129,6 +129,22 @@ impl Filter {
@@ -5103,7 +5168,7 @@ index 5f8d429..eb2b1f7 100644
      /// only scale the screens by whole numbers, leaving a border
      pub integer_scale: bool,
      /// how wide the top screen shows
-@@ -583,6 +604,32 @@ pub struct Settings {
+@@ -583,6 +604,34 @@ pub struct Settings {
      /// what the console's mic hears
      #[serde(deserialize_with = "or_default")]
      pub microphone: MicrophoneSource,
@@ -5111,6 +5176,8 @@ index 5f8d429..eb2b1f7 100644
 +    pub stick_aim_speed: f32,
 +    /// the control stick tilts the console while it's held over, for games that steer by tilting it
 +    pub stick_steers: bool,
++    /// the control stick slides a finger over the touch screen in Dream Team's giant battles
++    pub stick_swipes: bool,
 +    /// how strongly the attacks that need a fine hand answer it, Dream Team's Slingsniper and Star Rocket
 +    pub steer_strength: f32,
 +    /// the computer's own gyroscope turns the console too, a handheld PC's like the ROG Ally's
@@ -5136,7 +5203,7 @@ index 5f8d429..eb2b1f7 100644
      /// the name the player goes by in rooms, the console's own too
      pub nickname: String,
      /// the number that tells this console apart over local wireless, made once
-@@ -608,6 +655,10 @@ impl Default for Settings {
+@@ -608,6 +657,10 @@ impl Default for Settings {
              layout: Screens::Stacked,
              orientation: Orientation::North,
              filter: Filter::Smooth,
@@ -5147,12 +5214,13 @@ index 5f8d429..eb2b1f7 100644
              integer_scale: false,
              top_shape: TopShape::Console,
              stereo: Stereo3d::Off,
-@@ -625,6 +676,17 @@ impl Default for Settings {
+@@ -625,6 +678,18 @@ impl Default for Settings {
              camera: CameraSource::Webcam,
              camera_picture: None,
              microphone: MicrophoneSource::Nothing,
 +            stick_aim_speed: zakuro_core::services::hid::DEFAULT_STICK_SPEED,
 +            stick_steers: true,
++            stick_swipes: true,
 +            steer_strength: 1.0,
 +            device_gyro: true,
 +            device_gyro_sensitivity: 3.0,
@@ -5165,7 +5233,7 @@ index 5f8d429..eb2b1f7 100644
              nickname: String::new(),
              console_id: 0,
              room_address: String::new(),
-@@ -656,12 +718,14 @@ impl GameSettings {
+@@ -656,12 +721,14 @@ impl GameSettings {
          settings.layout = self.layout.unwrap_or(settings.layout);
          settings.orientation = self.orientation.unwrap_or(settings.orientation);
          settings.filter = self.filter.unwrap_or(settings.filter);
@@ -5180,7 +5248,7 @@ index 5f8d429..eb2b1f7 100644
      }
  }
  
-@@ -702,7 +766,10 @@ impl Settings {
+@@ -702,7 +769,10 @@ impl Settings {
      /// the saved settings, or the defaults when there are none
      pub fn load() -> Settings {
          let Some(path) = path() else { return Settings::default() };
@@ -5192,7 +5260,7 @@ index 5f8d429..eb2b1f7 100644
              Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
                  // kept aside, the next save would write over it
                  let aside = path.with_extension("toml.bad");
-@@ -732,6 +799,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
+@@ -732,6 +802,9 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
      std::fs::write(path, text)
  }
  
@@ -5202,7 +5270,7 @@ index 5f8d429..eb2b1f7 100644
  /// the system's place for a program's settings
  fn path() -> Option<PathBuf> {
      let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-@@ -742,7 +812,7 @@ fn path() -> Option<PathBuf> {
+@@ -742,7 +815,7 @@ fn path() -> Option<PathBuf> {
      } else {
          var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|home| home.join(".config")))
      };
@@ -5436,6 +5504,143 @@ index 0000000..dfc5133
 +        let alone = decide(&["FReal"], &screen(|_, _| [0; 3]), 400.0, false, false, true);
 +        assert!(smart.update(alone).is_none());
 +        assert!(smart.update(alone).is_some());
++    }
++}
+diff --git a/crates/zakuro/src/stick_touch.rs b/crates/zakuro/src/stick_touch.rs
+new file mode 100644
+index 0000000..730be39
+--- /dev/null
++++ b/crates/zakuro/src/stick_touch.rs
+@@ -0,0 +1,131 @@
++//! the control stick as a finger on the touch screen, for Dream Team's giant battles: they're played by sliding the
++//! stylus (the hammer, dodging, climbing), which a mouse does badly and a controller not at all.
++//! pushing the stick draws a line across the screen that way as the player sees it, turning it draws a circle,
++//! and letting go finishes the line and lifts the finger
++
++use crate::settings::Orientation;
++
++/// how far the stick has to go for the finger to come down, and how far back for it to lift
++const DOWN: f32 = 0.45;
++const UP: f32 = 0.3;
++/// where a line starts, on the other side of the middle, 1 is the furthest a finger goes
++const START: f32 = 0.5;
++/// how far the finger moves in a frame, a line takes about 8
++const STEP: f32 = 0.2;
++/// the furthest from the middle, as a share of the touch screen's half
++const REACH: f32 = 0.8;
++
++/// the finger, across and up as the player sees the screen, -1 to 1
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Finger {
++    at: [f32; 2],
++    to: [f32; 2],
++}
++
++#[derive(Debug, Default)]
++pub struct StickTouch {
++    finger: Option<Finger>,
++}
++
++impl StickTouch {
++    /// the point the stick touches this frame, w/ up on the stick positive, for a picture shown turned like orientation
++    pub fn step(&mut self, stick: [f32; 2], orientation: Orientation) -> Option<(u16, u16)> {
++        let length = stick[0].hypot(stick[1]);
++        let way = stick.map(|v| if length > 0.0 { v / length } else { 0.0 });
++        let Some(finger) = &mut self.finger else {
++            if length < DOWN {
++                return None;
++            }
++            let finger = Finger { at: way.map(|v| -v * START), to: way };
++            self.finger = Some(finger);
++            return Some(point(finger.at, orientation));
++        };
++        if length >= UP {
++            finger.to = way;
++        } else if finger.at == finger.to {
++            self.finger = None;
++            return None;
++        }
++        let left = [finger.to[0] - finger.at[0], finger.to[1] - finger.at[1]];
++        let distance = left[0].hypot(left[1]);
++        if distance <= STEP {
++            finger.at = finger.to;
++        } else {
++            for axis in 0..2 {
++                finger.at[axis] += left[axis] * STEP / distance;
++            }
++        }
++        Some(point(finger.at, orientation))
++    }
++
++    /// lifts the finger, something else has the touch screen
++    pub fn lift(&mut self) {
++        self.finger = None;
++    }
++}
++
++/// where a place the player sees is on the touch screen, turned like a touch in the window is
++fn point([across, up]: [f32; 2], orientation: Orientation) -> (u16, u16) {
++    let (u, v) = (0.5 + across * REACH * 0.5, 0.5 - up * REACH * 0.5);
++    let (u, v) = match orientation {
++        Orientation::North => (u, v),
++        Orientation::East => (v, 1.0 - u),
++        Orientation::South => (1.0 - u, 1.0 - v),
++        Orientation::West => (1.0 - v, u),
++    };
++    (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn line(stick: [f32; 2], held: usize, orientation: Orientation) -> Vec<(u16, u16)> {
++        let mut touch = StickTouch::default();
++        let mut points = Vec::new();
++        for frame in 0..60 {
++            match touch.step(if frame < held { stick } else { [0.0; 2] }, orientation) {
++                Some(point) => points.push(point),
++                None => break,
++            }
++        }
++        points
++    }
++
++    #[test]
++    fn a_flick_draws_the_whole_line_and_lifts() {
++        let points = line([1.0, 0.0], 2, Orientation::North);
++        assert!((7..=10).contains(&points.len()), "{points:?}");
++        assert!(points.windows(2).all(|p| p[1].0 > p[0].0 && p[1].1 == p[0].1), "{points:?}");
++        assert!(points[0].0 < 100 && points.last().unwrap().0 > 280, "{points:?}");
++    }
++
++    #[test]
++    fn a_line_goes_the_way_the_player_sees_it() {
++        // held like a book, up on the picture is right on the touch screen, right is down it
++        let up = line([0.0, 1.0], 2, Orientation::West);
++        assert!(up.last().unwrap().0 > up[0].0 && up.last().unwrap().1 == up[0].1, "{up:?}");
++        let right = line([1.0, 0.0], 2, Orientation::West);
++        assert!(right.last().unwrap().1 > right[0].1 && right.last().unwrap().0 == right[0].0, "{right:?}");
++    }
++
++    #[test]
++    fn holding_keeps_the_finger_down_and_a_small_lean_never_touches() {
++        assert_eq!(line([0.0, -1.0], 60, Orientation::West).len(), 60);
++        assert!(line([0.3, 0.2], 60, Orientation::West).is_empty());
++    }
++
++    #[test]
++    fn turning_the_stick_draws_a_circle() {
++        let mut touch = StickTouch::default();
++        let points: Vec<_> = (0..90)
++            .filter_map(|frame| {
++                let angle = frame as f32 / 30.0 * std::f32::consts::TAU;
++                touch.step([angle.cos(), angle.sin()], Orientation::North)
++            })
++            .collect();
++        assert_eq!(points.len(), 90);
++        let (xs, ys): (Vec<_>, Vec<_>) = points[20..].iter().copied().unzip();
++        assert!(xs.iter().max().unwrap() - xs.iter().min().unwrap() > 200 && ys.iter().max().unwrap() - ys.iter().min().unwrap() > 150);
 +    }
 +}
 diff --git a/crates/zakuro/src/zig.rs b/crates/zakuro/src/zig.rs
