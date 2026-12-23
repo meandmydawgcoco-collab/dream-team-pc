@@ -1,8 +1,12 @@
 # Builds the release zip: the patched zakuro.exe, PlayDreamTeam.exe and the licenses. NO game files.
 #   powershell -ExecutionPolicy Bypass -File scripts\make-release.ps1 0.1.0
-param([string]$Version = '0.2.0')
+param([string]$Version)
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
+# the version the program shows is the one in the VERSION file
+$shown = (Get-Content (Join-Path $repo 'VERSION') -Raw).Trim()
+if (-not $Version) { $Version = $shown }
+if ($Version -ne $shown) { Write-Host "VERSION says $shown, not $Version." -ForegroundColor Red; exit 1 }
 # the builder's own folders stay out of the exes (panic messages and debug info name source files)
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$repo=."
 & (Join-Path $PSScriptRoot 'build-zakuro.ps1')
