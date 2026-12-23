@@ -170,7 +170,7 @@ setting), **A** picks, **B** closes. The game ignores the controller while it's 
   infinite mushrooms in battle, infinite HP for Luigi in giant battles, and instant battle wins
   (not the final boss). The battle ones wait
   until a battle starts, so they never write into the field's memory. They're for the EU game with
-  its 1.1 update; on other versions the tab only lists cheats from your own Citra cheat file.
+  or without its 1.1 update; for other games the tab only lists cheats from your own Citra cheat file.
 - **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
   21:9), widescreen 3D, filter, brightness, bottom screen on/off, both screens, FPS counter. Saved
   for this game.

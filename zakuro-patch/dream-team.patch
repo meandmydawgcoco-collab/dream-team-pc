@@ -150,6 +150,21 @@ index 5f4504b..6aafdb2 100644
      /// moves the machine one instr forward, doing any due scheduling first
      pub fn step(&mut self, deadline: Option<u64>) -> StepOutcome {
          if self.exited {
+diff --git a/crates/zakuro-core/src/loader.rs b/crates/zakuro-core/src/loader.rs
+index b06a27c..002f223 100644
+--- a/crates/zakuro-core/src/loader.rs
++++ b/crates/zakuro-core/src/loader.rs
+@@ -63,6 +63,10 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
+     let mut title = Title::load(path)?;
+     log::info!("loaded {}", title.describe());
+     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
++    if !updated {
++        // one that can't be read isn't there for anything else either
++        config.update = None;
++    }
+     crate::mods::lay(&mut title, config.data_dir.as_deref());
+     let dlc = load_dlc(&title, &config.dlc);
+ 
 diff --git a/crates/zakuro-core/src/recompiled.rs b/crates/zakuro-core/src/recompiled.rs
 index 514e86f..1af3631 100644
 --- a/crates/zakuro-core/src/recompiled.rs
@@ -2855,7 +2870,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..375f2c5 100644
+index 301e984..32ec114 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -3453,7 +3468,15 @@ index 301e984..375f2c5 100644
          // a recording starts the clock at a known time, for playing it back
          let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
          let clock = zakuro_core::memory::config::host_clock();
-@@ -753,6 +1209,8 @@ impl App {
+@@ -740,6 +1196,7 @@ impl App {
+             }
+             None => None,
+         };
++        let update = config.update.clone();
+         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
+         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
+         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
+@@ -753,6 +1210,8 @@ impl App {
              .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
              .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
              .unwrap_or_default();
@@ -3462,7 +3485,18 @@ index 301e984..375f2c5 100644
          let mut game = Running::new(system, path.to_owned(), name);
          game.replay = replay;
          if let Some(record) = record {
-@@ -810,6 +1268,7 @@ impl App {
+@@ -780,6 +1239,10 @@ impl App {
+         if !notes.is_empty() {
+             self.menus.message = Some(notes.join("\n\n"));
+         }
++        if update.is_some() && game.system.config.update.is_none() {
++            let text = "The game's update can't be read, so it's playing without it. It has to be a decrypted copy, like the game itself.";
++            self.menus.toast = Some((text.to_owned(), Instant::now()));
++        }
+         self.game = Some(game);
+         // the new game's cameras see what the settings say, and it plays in the room the player's in
+         self.camera = None;
+@@ -810,6 +1273,7 @@ impl App {
          self.keyboard.release();
          // what the game had of its own goes w/ it
          self.active = self.settings.clone();
@@ -3470,7 +3504,7 @@ index 301e984..375f2c5 100644
          self.apply_layout();
      }
  
-@@ -822,6 +1281,7 @@ impl App {
+@@ -822,6 +1286,7 @@ impl App {
          }
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3478,7 +3512,7 @@ index 301e984..375f2c5 100644
          self.apply_layout();
      }
  
-@@ -863,6 +1323,10 @@ impl App {
+@@ -863,6 +1328,10 @@ impl App {
                  KeyCode::F11 => self.toggle_fullscreen(),
                  KeyCode::F5 if self.game.is_some() => self.save_state(),
                  KeyCode::F8 if self.game.is_some() => self.load_state(),
@@ -3489,7 +3523,7 @@ index 301e984..375f2c5 100644
                  _ => {}
              }
          }
-@@ -882,12 +1346,61 @@ impl App {
+@@ -882,12 +1351,61 @@ impl App {
  
      /// takes in the controllers' buttons, a binding waiting for one takes it, and Home opens and closes the menu over the game
      fn poll_gamepads(&mut self) {
@@ -3551,7 +3585,7 @@ index 301e984..375f2c5 100644
              } else if button == gilrs::Button::Mode && self.game.is_some() {
                  self.menus.menu_open = !self.menus.menu_open;
                  self.keyboard.release();
-@@ -895,6 +1408,17 @@ impl App {
+@@ -895,6 +1413,17 @@ impl App {
          }
      }
  
@@ -3569,7 +3603,7 @@ index 301e984..375f2c5 100644
      /// is the pointer busy w/ something other than the game
      fn pointer_taken(&self, consumed: bool) -> bool {
          consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
-@@ -904,7 +1428,10 @@ impl App {
+@@ -904,7 +1433,10 @@ impl App {
      fn touch(&mut self) {
          let Some(window) = &self.window else { return };
          let size = window.inner_size();
@@ -3581,7 +3615,7 @@ index 301e984..375f2c5 100644
          // w/ the top screen alone there's nothing to touch
          let Some(bottom) = bottom else {
              self.keyboard.touch(None);
-@@ -915,12 +1442,23 @@ impl App {
+@@ -915,12 +1447,23 @@ impl App {
          let inside = x >= 0.0 && y >= 0.0 && x < bottom.width && y < bottom.height;
          self.keyboard.touch((self.mouse_down && inside).then(|| {
              let (u, v) = (x / bottom.width, y / bottom.height);
@@ -3606,7 +3640,7 @@ index 301e984..375f2c5 100644
              (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
          }));
      }
-@@ -969,6 +1507,7 @@ impl App {
+@@ -969,6 +1512,7 @@ impl App {
      fn apply_settings(&mut self) {
          self.settings.save();
          self.active = self.settings.for_game(self.program_id());
@@ -3614,7 +3648,7 @@ index 301e984..375f2c5 100644
          if let Some(game) = &mut self.game {
              if game.system.gpu.interpolates() != self.active.frame_interpolation {
                  let on = game.system.set_interpolation(self.active.frame_interpolation);
-@@ -1036,6 +1575,12 @@ impl App {
+@@ -1036,6 +1580,12 @@ impl App {
          }
      }
  
@@ -3627,7 +3661,7 @@ index 301e984..375f2c5 100644
      /// puts the screens' arrangement and the window scale to use, sizing the window to them
      fn apply_layout(&mut self) {
          if let Some(backend) = &mut self.backend {
-@@ -1043,14 +1588,21 @@ impl App {
+@@ -1043,14 +1593,21 @@ impl App {
              backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
              backend.set_stereo(self.active.stereo());
          }
@@ -3650,7 +3684,7 @@ index 301e984..375f2c5 100644
                  backend.set_orientation(self.orientation.screen_orientation());
              }
              // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
-@@ -1353,11 +1905,15 @@ impl App {
+@@ -1353,11 +1910,15 @@ impl App {
          // a game waiting on its keyboard waits for the user, not running
          let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
          let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
@@ -3669,7 +3703,7 @@ index 301e984..375f2c5 100644
          if fast {
              // the output waits out fast forward instead of running dry
              if let Some(audio) = &self.audio {
-@@ -1385,7 +1941,7 @@ impl App {
+@@ -1385,7 +1946,7 @@ impl App {
  
          self.next_frame += FRAME_TIME;
          if fast {
@@ -3678,7 +3712,7 @@ index 301e984..375f2c5 100644
                  // n frames in one frame's time, never more than a frame behind
                  Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                  // nothing to wait for
-@@ -1424,7 +1980,13 @@ impl App {
+@@ -1424,7 +1985,13 @@ impl App {
              }
              if let Some(window) = &self.window {
                  let title = match &self.game {
@@ -3693,7 +3727,7 @@ index 301e984..375f2c5 100644
                      None => "Zakuro".to_owned(),
                  };
                  window.set_title(&title);
-@@ -1443,19 +2005,112 @@ impl App {
+@@ -1443,19 +2010,112 @@ impl App {
  
      /// runs one frame of the game
      fn emulate(&mut self) {
@@ -3807,7 +3841,7 @@ index 301e984..375f2c5 100644
          // the overlay reads the game the program was built on, not another one its library opened
          let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
          if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
-@@ -1611,6 +2266,11 @@ impl App {
+@@ -1611,6 +2271,11 @@ impl App {
      fn save_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3819,7 +3853,7 @@ index 301e984..375f2c5 100644
          let Some(game) = &mut self.game else { return };
          let started = Instant::now();
          let saved = game.system.save_state().and_then(|bytes| {
-@@ -1622,6 +2282,8 @@ impl App {
+@@ -1622,6 +2287,8 @@ impl App {
          });
          match saved {
              Ok(()) => {
@@ -3828,7 +3862,7 @@ index 301e984..375f2c5 100644
                  log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
                  self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
              }
-@@ -1635,17 +2297,22 @@ impl App {
+@@ -1635,17 +2302,22 @@ impl App {
      fn load_state(&mut self) {
          let slot = self.menus.slot;
          let Some(path) = self.state_path(slot) else { return };
@@ -3853,7 +3887,7 @@ index 301e984..375f2c5 100644
                  self.menus.menu_open = false;
                  // the overlay's line was about the memory b4, the next frame gives the one about the state
                  self.overlay_corner = None;
-@@ -1658,6 +2325,270 @@ impl App {
+@@ -1658,6 +2330,270 @@ impl App {
          self.next_frame = Instant::now();
      }
  
@@ -4124,7 +4158,7 @@ index 301e984..375f2c5 100644
      /// the file of the running game's cheats
      fn cheats_path(&self) -> Option<PathBuf> {
          let program_id = self.game.as_ref()?.system.title.as_ref()?.program_id();
-@@ -1683,6 +2614,7 @@ impl App {
+@@ -1683,6 +2619,7 @@ impl App {
              .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
              .map(ago);
          let program_id = self.program_id();
@@ -4132,7 +4166,7 @@ index 301e984..375f2c5 100644
          let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
          let show_fps = self.settings.show_fps;
          let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
-@@ -1701,6 +2633,7 @@ impl App {
+@@ -1701,6 +2638,7 @@ impl App {
              game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
          });
          let corner = self.overlay_corner.clone().filter(|_| game.is_some());
@@ -4140,7 +4174,7 @@ index 301e984..375f2c5 100644
          let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
          let mut actions = Vec::new();
          let overlay = gui.frame(window, |ui| {
-@@ -1725,6 +2658,9 @@ impl App {
+@@ -1725,6 +2663,9 @@ impl App {
              if let Some(request) = &keyboard {
                  actions.extend(menus.keyboard(ui.ctx(), request));
              }
@@ -4151,10 +4185,30 @@ index 301e984..375f2c5 100644
              menus.message(ui.ctx());
          });
 diff --git a/crates/zakuro/src/menus.rs b/crates/zakuro/src/menus.rs
-index d3478f8..101c760 100644
+index d3478f8..b0a5dd1 100644
 --- a/crates/zakuro/src/menus.rs
 +++ b/crates/zakuro/src/menus.rs
-@@ -728,8 +728,19 @@ impl Menus {
+@@ -400,15 +400,13 @@ impl Menus {
+         let mut actions = Vec::new();
+         let ctx = ui.ctx().clone();
+         if let Some((text, since)) = &self.toast {
+-            if since.elapsed() < std::time::Duration::from_millis(2500) {
++            // a long one stays longer, to be read
++            let stays = 2500 + 60 * text.chars().count().saturating_sub(40) as u64;
++            if since.elapsed() < std::time::Duration::from_millis(stays) {
+                 egui::Area::new(egui::Id::new("toast"))
+                     .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+                     .interactable(false)
+-                    .show(&ctx, |ui| {
+-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+-                            ui.label(text);
+-                        });
+-                    });
++                    .show(&ctx, |ui| one_line(ui, text));
+                 ctx.request_repaint();
+             } else {
+                 self.toast = None;
+@@ -728,8 +726,19 @@ impl Menus {
                  screens(ui, &mut settings.layout);
                  rotation(ui, &mut settings.orientation);
                  filter(ui, &mut settings.filter);
@@ -4174,7 +4228,7 @@ index d3478f8..101c760 100644
                  stereo_3d(ui, &mut settings.stereo);
                  let stereo = settings.stereo != Stereo3d::Off;
                  ui.add_enabled_ui(stereo, |ui| depth_3d(ui, &mut settings.depth_3d));
-@@ -823,6 +834,29 @@ impl Menus {
+@@ -823,6 +832,29 @@ impl Menus {
                  }
                  ui.label(RichText::new("Drag with the right mouse button to tilt the console, for games that use the motion sensors.").weak());
  
@@ -4204,7 +4258,7 @@ index d3478f8..101c760 100644
                  ui.separator();
                  ui.heading("Controller");
                  egui::Grid::new("controller").num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-@@ -883,6 +917,7 @@ impl Menus {
+@@ -883,6 +915,7 @@ impl Menus {
                  own(ui, &mut game.layout, &general.layout, screens);
                  own(ui, &mut game.orientation, &general.orientation, rotation);
                  own(ui, &mut game.filter, &general.filter, filter);
@@ -4212,7 +4266,7 @@ index d3478f8..101c760 100644
                  own(ui, &mut game.integer_scale, &general.integer_scale, integer_scale);
                  own(ui, &mut game.top_shape, &general.top_shape, top_shape);
                  own(ui, &mut game.stereo, &general.stereo, stereo_3d);
-@@ -1070,7 +1105,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
+@@ -1070,7 +1103,12 @@ fn filter(ui: &mut egui::Ui, value: &mut Filter) {
              }
          })
          .response
@@ -4226,12 +4280,28 @@ index d3478f8..101c760 100644
  }
  
  fn integer_scale(ui: &mut egui::Ui, value: &mut bool) {
+@@ -1117,6 +1155,15 @@ fn language(ui: &mut egui::Ui, value: &mut Language) {
+         .on_hover_text("The console's system language, which titles pick their localised text and files by. It changes with the next game started, or Reset.");
+ }
+ 
++/// a message over the game in a box as wide as its words, wrapped only where the window ends. an area left to itself
++/// keeps the width of what it said b4, so a long message after a short one stood in a narrow column
++fn one_line(ui: &mut egui::Ui, text: &str) -> egui::Rect {
++    let most = (ui.ctx().content_rect().width() - 48.0).max(120.0);
++    let frame = egui::Frame::popup(ui.style());
++    let galley = ui.painter().layout(text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color(), most);
++    frame.show(ui, |ui| ui.add(egui::Label::new(galley).extend())).response.rect
++}
++
+ /// what runs the game's code
+ fn code(ui: &mut egui::Ui, recompiled: &mut bool) {
+     ui.radio_value(recompiled, true, "Recompiled code when there is some");
 diff --git a/crates/zakuro/src/pad_panel.rs b/crates/zakuro/src/pad_panel.rs
 new file mode 100644
-index 0000000..6672bd3
+index 0000000..d61368d
 --- /dev/null
 +++ b/crates/zakuro/src/pad_panel.rs
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,600 @@
 +//! the controller's own menu over the game, X held half a second opens it during gameplay:
 +//! a Cheats tab, codes tested on this game, and a Debug tab of test spots to save and go back to,
 +//! LB and RB go from one tab to the other, the d-pad moves, A picks, B or X closes
@@ -4323,19 +4393,66 @@ index 0000000..6672bd3
 +/// the cheat files that have it get the new one
 +const OLD_GIANT_HP: &str = "D3000000 006CF9F0\n60000000 00000000\nB0000000 00000000\n600001E4 00000000\nB00001E4 00000000\n50002E4C 42C80000\n40002E48 00000000\n30002E48 42C80000\n00002E48 42C80000\nD2000000 00000000";
 +
-+/// the cheats this menu brings for a game, the codes fit one version, so only w/ the update they're for
-+pub fn known(program_id: u64, updated: bool) -> &'static [Known] {
-+    if program_id == DREAM_TEAM_EU && updated { DREAM_TEAM_CHEATS } else { &[] }
++/// the version of Dream Team's code that runs, told by the size of its code, so a copy w/ the update built in counts too,
++/// and one whose update couldn't be read doesn't
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Version {
++    /// as it came out
++    First,
++    /// w/ the 1.1 update
++    Updated,
++}
++
++/// where the game's own data starts and ends in the 1.1 update, the addresses here are all the update's
++const DATA: std::ops::Range<u32> = 0x006C_9000..0x0071_2200;
++/// how much further up all of it is in the first version, its code being a page longer, nothing else of it moved
++const FIRST_FURTHER: u32 = 0x1000;
++
++impl Version {
++    pub fn of(system: &System) -> Option<Version> {
++        let title = system.title.as_ref().filter(|title| title.program_id() == DREAM_TEAM_EU)?;
++        match title.exheader.text.size {
++            0x53_D0C8 => Some(Version::First),
++            0x53_CA18 => Some(Version::Updated),
++            _ => None,
++        }
++    }
++
++    /// where this version has what the update has at an address of its data
++    fn at(self, addr: u32) -> u32 {
++        if self == Version::First && DATA.contains(&addr) { addr + FIRST_FURTHER } else { addr }
++    }
++
++    /// a cheat's code for this version, from the update's
++    fn code(self, code: &str) -> Vec<String> {
++        let word = |text: &str| u32::from_str_radix(text, 16).unwrap_or(0);
++        code.lines()
++            .map(|line| match line.split_once(' ') {
++                // D3 sets the offset from its second word, the others have the address in their first
++                Some(("D3000000", at)) => format!("D3000000 {:08X}", self.at(word(at))),
++                Some((first, value)) => {
++                    let (kind, addr) = (word(first) & 0xF000_0000, word(first) & 0x0FFF_FFFF);
++                    format!("{:08X} {value}", kind | self.at(addr))
++                }
++                None => line.to_owned(),
++            })
++            .collect()
++    }
++}
++
++/// the cheats this menu brings for a game, their codes are the update's, Version::code has a version's own
++pub fn known(version: Option<Version>) -> &'static [Known] {
++    if version.is_some() { DREAM_TEAM_CHEATS } else { &[] }
 +}
 +
 +/// puts the menu's cheats the game's cheat file doesn't have yet in its list, off, they're saved w/ it once one's turned on
 +pub fn add_known(system: &mut System) {
-+    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
-+    for known in known(program_id, system.config.update.is_some()) {
-+        let lines = known.code.lines().map(str::to_owned).collect();
-+        let mut brought = zakuro_core::cheats::Cheat::new(known.name, lines, vec![known.note.to_owned()]);
++    let Some(version) = Version::of(system) else { return };
++    for known in known(Some(version)) {
++        let mut brought = zakuro_core::cheats::Cheat::new(known.name, version.code(known.code), vec![known.note.to_owned()]);
 +        match system.cheats.iter_mut().find(|cheat| cheat.name == known.name) {
-+            Some(cheat) if cheat.lines().iter().map(String::as_str).eq(OLD_GIANT_HP.lines()) => {
++            // an older code of ours, or the other version's: the update was added or taken away since
++            Some(cheat) if [Version::First, Version::Updated].iter().any(|version| cheat.lines() == version.code(known.code) || cheat.lines() == version.code(OLD_GIANT_HP)) => {
 +                brought.enabled = cheat.enabled;
 +                *cheat = brought;
 +            }
@@ -4371,27 +4488,23 @@ index 0000000..6672bd3
 +    // the giant battles are played w/ the console held like a book
 +    let book = system.cro.modules.iter().any(|module| module.name == "HugeBattle");
 +    zakuro_core::services::hid::BOOK.store(book, std::sync::atomic::Ordering::Relaxed);
-+    let Some(program_id) = system.title.as_ref().map(|title| title.program_id()) else { return };
-+    if program_id == DREAM_TEAM_EU && system.config.update.is_some() {
-+        steer_attacks(system);
-+    }
-+    let known = known(program_id, system.config.update.is_some());
++    let Some(version) = Version::of(system) else { return };
++    steer_attacks(system, version);
++    let known = known(Some(version));
 +    for cheat in &mut system.cheats {
 +        if let Some(known) = known.iter().find(|known| !known.only_in.is_empty() && known.name == cheat.name) {
 +            cheat.paused = !system.cro.modules.iter().any(|module| known.only_in.contains(&module.name.as_str()));
 +        }
 +    }
-+    if program_id == DREAM_TEAM_EU && system.config.update.is_some() {
-+        log_giant_health(system, book);
-+    }
++    log_giant_health(system, version, book);
 +}
 +
 +/// giant Luigi's health as last seen, for the log
 +static GIANT_LUIGI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 +
 +/// writes in the log what giant Luigi's health does and if the cheat for it is on, so a player's log tells what happened
-+fn log_giant_health(system: &mut System, book: bool) {
-+    let base = if book { word(system, 0x006C_F9F0) } else { 0 };
++fn log_giant_health(system: &mut System, version: Version, book: bool) {
++    let base = if book { word(system, version.at(0x006C_F9F0)) } else { 0 };
 +    let battle = if base == 0 { 0 } else { word(system, base + 0x1E4) };
 +    let now = if battle == 0 { 0 } else { word(system, battle + 0x2E48) };
 +    let before = GIANT_LUIGI.swap(now, std::sync::atomic::Ordering::Relaxed);
@@ -4405,9 +4518,9 @@ index 0000000..6672bd3
 +
 +/// has the stick steer Dream Team's special attack under way the way it needs, and keeps the picture level in Star Rocket,
 +/// the game tilts it as far as the console to even out a player's hands, w/ a stick it's only in the way
-+fn steer_attacks(system: &mut System) {
++fn steer_attacks(system: &mut System, version: Version) {
 +    use zakuro_core::services::hid;
-+    let attack = special_attack(system);
++    let attack = special_attack(system, version);
 +    let steers = match attack {
 +        Some(SLINGSNIPER) => hid::STEERS_AIM,
 +        Some(STAR_ROCKET) => hid::STEERS_FLIGHT,
@@ -4416,7 +4529,8 @@ index 0000000..6672bd3
 +    hid::STEERS.store(steers, std::sync::atomic::Ordering::Relaxed);
 +    let level = attack == Some(STAR_ROCKET) && hid::AIM.lock().is_ok_and(|aim| aim.stick_steers);
 +    let (from, to) = if level { (SKIP_LEVEL, SKIP_ALWAYS) } else { (SKIP_ALWAYS, SKIP_LEVEL) };
-+    zakuro_core::cheats::swap_code(system, CAMERA_TILT, from, to);
++    let camera_tilt = if version == Version::First { CAMERA_TILT_FIRST } else { CAMERA_TILT };
++    zakuro_core::cheats::swap_code(system, camera_tilt, from, to);
 +}
 +
 +/// a word of the game's memory
@@ -4436,12 +4550,14 @@ index 0000000..6672bd3
 +const STAR_ROCKET: u16 = 0xB008;
 +/// where the battle's camera leaves out turning the picture when its tilt is 0, a beq, and the b that always leaves it out
 +const CAMERA_TILT: u32 = 0x0058_F0D4;
++/// the same in the first version, whose code did move
++const CAMERA_TILT_FIRST: u32 = 0x0058_F5D0;
 +const SKIP_LEVEL: u32 = 0x0A00_0008;
 +const SKIP_ALWAYS: u32 = 0xEA00_0008;
 +
 +/// Dream Team's special attack under way
-+fn special_attack(system: &mut System) -> Option<u16> {
-+    let battle = word(system, BATTLE_SYSTEM);
++fn special_attack(system: &mut System, version: Version) -> Option<u16> {
++    let battle = word(system, version.at(BATTLE_SYSTEM));
 +    // no battle, no battle system, the heap starts here
 +    if battle < 0x0800_0000 {
 +        return None;
@@ -4453,6 +4569,12 @@ index 0000000..6672bd3
 +
 +/// Dream Team's field system, FieldSystem::_Sys, the real or dream world's while one's loaded
 +const FIELD_SYSTEM: u32 = 0x006D_1648;
++
++fn field_system(system: &mut System) -> u32 {
++    let at = Version::of(system).map_or(FIELD_SYSTEM, |version| version.at(FIELD_SYSTEM));
++    word(system, at)
++}
++
 +/// FieldSystem's virtual function that starts giant battle n, the one the field's events call
 +const START_GIANT_BATTLE_SLOT: u32 = 17;
 +
@@ -4461,7 +4583,7 @@ index 0000000..6672bd3
 +    if !Context::of(system).gameplay || Context::of(system).battle {
 +        return Err("Giant battles start from the field".to_owned());
 +    }
-+    let field = word(system, FIELD_SYSTEM);
++    let field = field_system(system);
 +    if field == 0 {
 +        return Err("The field isn't loaded".to_owned());
 +    }
@@ -4520,8 +4642,8 @@ index 0000000..6672bd3
 +
 +/// jumps to a test spot
 +pub fn go(system: &mut System, spot: &TestSpot) -> Result<(), String> {
-+    if system.config.update.is_none() {
-+        return Err("Test spots need the game's 1.1 update".to_owned());
++    if Version::of(system).is_none() {
++        return Err("Test spots don't know this version of the game".to_owned());
 +    }
 +    match spot.kind {
 +        SpotKind::GiantBattle(number) => start_giant_battle(system, number),
@@ -4540,7 +4662,7 @@ index 0000000..6672bd3
 +    if !context.gameplay || context.battle {
 +        return Err("Warps work from the field".to_owned());
 +    }
-+    let field = word(system, FIELD_SYSTEM);
++    let field = field_system(system);
 +    if field == 0 {
 +        return Err("The field isn't loaded".to_owned());
 +    }
@@ -4558,7 +4680,7 @@ index 0000000..6672bd3
 +
 +/// calls FieldSystem's virtual function of this slot w/ these args, a dev tool for finding what each does
 +pub fn call_field(system: &mut System, slot: u32, args: &[u32]) -> Result<u32, String> {
-+    let field = word(system, FIELD_SYSTEM);
++    let field = field_system(system);
 +    if field == 0 {
 +        return Err("The field isn't loaded".to_owned());
 +    }
@@ -4763,7 +4885,21 @@ index 0000000..6672bd3
 +    fn codes_parse() {
 +        for known in DREAM_TEAM_CHEATS {
 +            assert!(known.code.lines().all(zakuro_core::cheats::is_code), "{}", known.name);
++            assert!(Version::First.code(known.code).iter().all(|line| zakuro_core::cheats::is_code(line)), "{}", known.name);
++            assert!(Version::Updated.code(known.code).iter().map(String::as_str).eq(known.code.lines()), "{}", known.name);
 +        }
++    }
++
++    /// the first version has its data a page further up, and what isn't data stays
++    #[test]
++    fn codes_fit_the_first_version() {
++        let code = |name: &str| Version::First.code(DREAM_TEAM_CHEATS.iter().find(|known| known.name == name).unwrap().code).join("\n");
++        assert_eq!(code("999,999 Coins"), "006E95EC 000F423F");
++        assert!(code("All Beans x99").contains("106E9607 00006363"));
++        let giant = code(GIANT_HP);
++        assert!(giant.starts_with("D3000000 006D09F0\n60000000 00000000\nB0000000 00000000\n600001E4"));
++        assert!(giant.contains("\n00002E48 42C80000\nD2000000 00000000"));
++        assert!(code("Infinite Mushrooms in Battle").starts_with("D3000000 148EB2A0\n50000000"), "the heap is no data of its");
 +    }
 +}
 diff --git a/crates/zakuro/src/portable.rs b/crates/zakuro/src/portable.rs
