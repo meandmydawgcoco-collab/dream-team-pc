@@ -111,12 +111,15 @@ Your controller works like the 3DS's buttons. On top of that:
 | Right stick click | Both screens side by side, click again to go back |
 | Control stick (left stick), in special attacks where you tilt the 3DS | Tilts the 3DS that way, let go and it levels out. In Slingsniper it moves the crosshair: tap for fine aim, hold to speed up. Esc > Aiming has a sensitivity slider for Slingsniper and Star Rocket, and turns it off |
 | Control stick (left stick), in giant battles | Slides on the touch screen that way: push left to swing the hammer left, up to jump or dodge. Turning the stick draws a circle. Esc > Aiming turns it off. Choosing an attack is still a tap |
+| Right stick, in giant battles | Tilts the 3DS the way you push it, as you see it on screen, and levels it when you let go. For the parts played by tilting, like the spinning duel with giant Bowser. Esc > Aiming has a slider for how far it tilts, and turns it off |
 | Right stick, in moves that ask you to turn the 3DS | Turns the 3DS. **F7** flips its directions if they feel the wrong way round |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
 | X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
 | Tapping the PC's touch screen, or the mouse | Touches the bottom screen wherever it shows, drags too |
 | Esc / Home button | Zakuro's menu (settings, save states, controls) |
 | F11 | Full screen on and off |
+
+**Sound:** Esc > Sound has three sliders: the overall volume, the music, and the sound effects and voices.
 
 ## HD textures (optional)
 
