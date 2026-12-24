@@ -2996,7 +2996,7 @@ index 8547446..3a23db8 100644
 +    pulled
 +}
 diff --git a/crates/zakuro/src/lib.rs b/crates/zakuro/src/lib.rs
-index 301e984..5d6d184 100644
+index 301e984..1800fb9 100644
 --- a/crates/zakuro/src/lib.rs
 +++ b/crates/zakuro/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -3193,7 +3193,7 @@ index 301e984..5d6d184 100644
 +        }
 +        // the giant battles' picture is turned as the smart layout shows it, there the right stick leans the console
 +        if zakuro_core::services::hid::BOOK.load(std::sync::atomic::Ordering::Relaxed) {
-+            input.tilt = stick_touch::lean([input.c_stick_x, input.c_stick_y], Orientation::West, 1.0);
++            input.tilt = stick_touch.lean_to([input.c_stick_x, input.c_stick_y], Orientation::West, 1.0);
 +            (input.c_stick_x, input.c_stick_y) = (0.0, 0.0);
 +        }
 +        if zakuro_core::services::hid::BOOK.load(std::sync::atomic::Ordering::Relaxed) && input.touch.is_none() {
@@ -3949,7 +3949,7 @@ index 301e984..5d6d184 100644
 +        let book = zakuro_core::services::hid::BOOK.load(std::sync::atomic::Ordering::Relaxed);
 +        // and their tilting parts w/ the right stick, which leans the console instead of turning it there
 +        if self.active.stick_leans && book {
-+            let lean = stick_touch::lean([input.c_stick_x, input.c_stick_y], turned, self.active.lean_strength);
++            let lean = self.stick_touch.lean_to([input.c_stick_x, input.c_stick_y], turned, self.active.lean_strength);
 +            input.tilt = [input.tilt[0] + lean[0], input.tilt[1] + lean[1]];
 +            (input.c_stick_x, input.c_stick_y) = (0.0, 0.0);
 +        }
@@ -5879,10 +5879,10 @@ index 0000000..dfc5133
 +}
 diff --git a/crates/zakuro/src/stick_touch.rs b/crates/zakuro/src/stick_touch.rs
 new file mode 100644
-index 0000000..9f2a1f8
+index 0000000..4f31e3b
 --- /dev/null
 +++ b/crates/zakuro/src/stick_touch.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,223 @@
 +//! the control stick as a finger on the touch screen, for Dream Team's giant battles: they're played by sliding the
 +//! stylus (the hammer, dodging, climbing), which a mouse does badly and a controller not at all.
 +//! pushing the stick draws a line across the screen that way as the player sees it, turning it draws a circle,
@@ -5910,6 +5910,8 @@ index 0000000..9f2a1f8
 +#[derive(Debug, Default)]
 +pub struct StickTouch {
 +    finger: Option<Finger>,
++    /// how far the right stick has the console leant by now, see lean_to
++    leant: [f32; 2],
 +}
 +
 +impl StickTouch {
@@ -5943,6 +5945,27 @@ index 0000000..9f2a1f8
 +        Some(point(finger.at, orientation))
 +    }
 +
++    /// the console's lean for the right stick this frame. it never creeps: the console's library takes no notice of a slow
++    /// turn, so a stick eased over and let go quickly would count only the way back and the game would see a lean the
++    /// other way. the lean waits till the stick has moved a notch, then goes there quickly, in and out alike
++    pub fn lean_to(&mut self, stick: [f32; 2], orientation: Orientation, strength: f32) -> [f32; 2] {
++        let to = lean(stick, orientation, strength);
++        let left = [to[0] - self.leant[0], to[1] - self.leant[1]];
++        let distance = left[0].hypot(left[1]);
++        if distance > LEAN_NOTCH || (to == [0.0; 2] && distance > 0.0) || self.moving(distance) {
++            let step = LEAN_STEP.min(distance);
++            for axis in 0..2 {
++                self.leant[axis] += left[axis] / distance * step;
++            }
++        }
++        self.leant
++    }
++
++    /// a move under way is finished, it doesn't stop a notch short
++    fn moving(&self, distance: f32) -> bool {
++        distance > 1e-4 && distance < LEAN_NOTCH && self.leant != [0.0; 2] && (distance / LEAN_STEP).fract() < 1e-3
++    }
++
 +    /// lifts the finger, something else has the touch screen
 +    pub fn lift(&mut self) {
 +        self.finger = None;
@@ -5953,6 +5976,11 @@ index 0000000..9f2a1f8
 +const LEAN_DEADZONE: f32 = 0.15;
 +/// how far the console leans w/ the stick all the way over, at a strength of 1
 +const LEAN_FULL: f32 = std::f32::consts::FRAC_PI_4;
++
++/// the lean follows the stick once it's this far from where the console is, a twentieth of a full lean
++const LEAN_NOTCH: f32 = LEAN_FULL / 20.0;
++/// and moves this far a frame, some 270 degrees a second, a hand's quick tilt that the sensors' library counts in full
++const LEAN_STEP: f32 = LEAN_FULL / 10.0;
 +
 +/// the console's lean for a stick, toward its screen's right and toward its bottom like the mouse's drag leans it,
 +/// for a picture shown turned like orientation: the stick's right leans what the player sees to the right.
@@ -6020,6 +6048,25 @@ index 0000000..9f2a1f8
 +        // half way over leans less, and twice the strength twice as far
 +        let half = lean([0.575, 0.0], Orientation::North, 1.0)[0];
 +        assert!((half - LEAN_FULL / 2.0).abs() < 1e-3 && (lean([0.575, 0.0], Orientation::North, 2.0)[0] - half * 2.0).abs() < 1e-3);
++    }
++
++    #[test]
++    fn the_lean_moves_quickly_or_not_at_all() {
++        let mut touch = StickTouch::default();
++        let mut last = [0.0f32; 2];
++        let mut moves = Vec::new();
++        // the stick eased over to the right in two seconds, held, then let go at once
++        for frame in 0..240 {
++            let stick = if frame < 120 { frame as f32 / 120.0 } else if frame < 180 { 1.0 } else { 0.0 };
++            let lean = touch.lean_to([stick, 0.0], Orientation::North, 1.0);
++            moves.push(lean[0] - last[0]);
++            last = lean;
++        }
++        // every move is a quick one, never the creep the sensors' library takes for drift
++        assert!(moves.iter().all(|m| *m == 0.0 || m.abs() >= LEAN_NOTCH * 0.99), "{moves:?}");
++        // it got all the way over, and came all the way back
++        assert!((moves[..180].iter().sum::<f32>() - LEAN_FULL).abs() < LEAN_NOTCH * 1.01);
++        assert_eq!(last, [0.0; 2]);
 +    }
 +
 +    #[test]
