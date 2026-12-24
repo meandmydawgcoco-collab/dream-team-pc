@@ -11,7 +11,7 @@
     },
     {
       "id": "update",
-      "label": "Its 1.1 update, decrypted (.cia), title 0004000E000D9000. Needed for the cheats.",
+      "label": "Its 1.1 update, decrypted (.cia), title 0004000E000D9000. Optional: the cheats work without it too.",
       "role": "update",
       "optional": true,
       "formats": [{ "type": "file", "extensions": ["cia"] }]
