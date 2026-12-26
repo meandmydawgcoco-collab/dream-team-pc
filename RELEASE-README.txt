@@ -18,7 +18,7 @@ Controls: your controller works like the 3DS's buttons.
   Right stick ................ turns the 3DS in moves that ask for it (F7 flips it)
   Right stick, giant battles . tilts the 3DS the way you push it (spinning duel with Bowser)
   Esc > Sound ................ sliders for volume, music, and sound effects
-  X held, while playing ...... cheats, display, test spots, save states (LB/RB tabs)
+  F2, or X held a moment ..... the menu: cheats, settings, test spots, save states
   Esc or the Home button ..... Zakuro's menu
   F11 ........................ full screen on / off
 

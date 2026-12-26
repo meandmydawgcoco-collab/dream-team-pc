@@ -114,7 +114,7 @@ Your controller works like the 3DS's buttons. On top of that:
 | Right stick, in giant battles | Tilts the 3DS the way you push it, as you see it on screen, and levels it when you let go. For the parts played by tilting, like the spinning duel with giant Bowser. Esc > Aiming has a slider for how far it tilts, and turns it off |
 | Right stick, in moves that ask you to turn the 3DS | Turns the 3DS. **F7** flips its directions if they feel the wrong way round |
 | Right stick held in (half a second) | Bottom screen off, hold again for on |
-| X held (half a second), during gameplay | The X menu: cheats, display, test spots, save states |
+| F2, or X held (half a second) during gameplay | The F2 menu: cheats, settings, test spots, save states |
 | Tapping the PC's touch screen, or the mouse | Touches the bottom screen wherever it shows, drags too |
 | Esc / Home button | Zakuro's menu (settings, save states, controls) |
 | F11 | Full screen on and off |
@@ -162,33 +162,38 @@ zakuro/target/release/zakuro --recompile /path/to/game.cia /path/to/update.cia -
 zakuro/target/release/zakuro --update=/path/to/update.cia /path/to/game.cia
 ```
 
-## The X menu (cheats, display, test spots, save states)
+## The F2 menu (cheats, settings, test spots, save states)
 
-Hold **X** for half a second while playing (on the field or in a battle). A tap of X still goes to
-the game. In the menu: **LB / RB** switch tabs, the **d-pad** moves (left and right change a
-setting), **A** picks, **B** closes. The game ignores the controller while it's open.
+Press **F2**, or hold **X** for half a second while playing (on the field or in a battle). A tap of X
+still goes to the game. In the menu: **LB / RB** (Q / E) switch tabs, the **d-pad** or the left stick
+(arrow keys) moves, left and right change a setting, **A** (Enter) picks and **B** (Esc) goes back. The
+mouse and a finger work too. The game waits while it's open.
 
 - **Cheats**: game speed (1x, 2x or 4x, no sound while faster), fast text (presses A for you and
   runs at 4x while people talk or subtitles show, picking the first answer to questions), 999,999 coins, all items, beans and gear at 99, max stats for Mario and Luigi,
-  infinite mushrooms in battle, infinite HP for Luigi in giant battles, and instant battle wins
-  (not the final boss). The battle ones wait
+  infinite mushrooms in battle, infinite HP for Luigi in giant battles, instant battle wins
+  (not the final boss), and all Bros. and Luiginary Attacks from the start (they stay once you save). The battle ones wait
   until a battle starts, so they never write into the field's memory. They're for the EU game with
   or without its 1.1 update; for other games the tab only lists cheats from your own Citra cheat file.
-- **Display**: smart layout on/off, the layout used without it, top screen shape (4:3 / 16:9 /
-  21:9), widescreen 3D, filter, brightness, bottom screen on/off, both screens, FPS counter. Saved
-  for this game.
+- **Settings**, in groups: Picture, Screens, Sound, Controls, Tilting the 3DS and On-screen messages.
+  Saved for this game.
   - **Filter**: *Smooth* is the plain picture. *Sharp* sharpens edges and the game's textures
     (which are made of the 3DS's few pixels, so they look soft even at high resolution) without
     adding halos. *Pixels* shows each of the 3DS's own pixels as a square.
   - **Brightness**: *Normal* is the game as it was made; +1 to +6 lift the dark and middle tones
     (black stays black, white stays white), -1 and -2 darken. Also in the Esc menu's settings.
+  - **Controls**: every key and controller button can be changed there. **Controller** puts A, B, X and Y
+    where a Nintendo, Xbox or PlayStation controller has them. **Pause** picks two controller buttons
+    that pause the game together (off until you pick them).
+  - **On-screen messages**: how long they stay, their size, and the time between two.
 - **Test spots**: jump straight to any of the five giant battles, or warp to 16 areas (8 in the
   real world, 8 dream worlds) to check how the screens look there. They use the game's own
   functions, the ones its story scripts and doors call. Every jump first saves the moment before
   it, and the top row takes you back. Jump while walking around, not during a cutscene. Warps keep
   Mario's position from where you were, so he may start off-screen.
 - **Save states**: save to slot 1-9 (d-pad left and right pick the slot) and load any slot. Each
-  slot shows where it was saved and how long ago.
+  slot shows where it was saved and how long ago. It asks before it overwrites or loads one.
+- **Program**: pause, full screen, reset the game, exit.
 
 Cheats and test spots can break a save. Use them on a spare save file.
 

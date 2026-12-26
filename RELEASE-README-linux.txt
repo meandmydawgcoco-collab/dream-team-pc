@@ -25,7 +25,7 @@ Controls: your controller works like the 3DS's buttons.
   Right stick held in ........ bottom screen off / on
   Left stick ................. steers the special attacks where you tilt the 3DS
   Right stick ................ turns the 3DS in moves that ask for it (F7 flips it)
-  X held, while playing ...... cheats, display, test spots, save states (LB/RB tabs)
+  F2, or X held a moment ..... the menu: cheats, settings, test spots, save states
   Esc or the Home button ..... Zakuro's menu
   F11 ........................ full screen on / off
 
