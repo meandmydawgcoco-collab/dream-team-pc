@@ -95,20 +95,26 @@ index 1916d1a..1a7a924 100644
          if ranges.text_changed && !library.checks_itself() {
              log::warn!("cheats changed the game's code, which its recompiled code, made by an older 3dsrecomp, can't tell, recompiling the game again makes them work");
 diff --git a/crates/zakuro-core/src/lib.rs b/crates/zakuro-core/src/lib.rs
-index 5f4504b..6aafdb2 100644
+index 5f4504b..503a972 100644
 --- a/crates/zakuro-core/src/lib.rs
 +++ b/crates/zakuro-core/src/lib.rs
-@@ -344,6 +344,51 @@ impl System {
+@@ -344,6 +344,57 @@ impl System {
          FrameOutcome::Completed
      }
  
 +    /// runs a function of the game's to its return in the interpreter, between frames, like an interrupt would:
-+    /// the registers are put back after, the stack it uses is below the running thread's, an svc stops it
++    /// the registers are put back after, the stack it uses is below the main thread's, an svc stops it
 +    /// (a function that'd wait or call the kernel isn't one to call this way), returns its r0
 +    pub fn call_guest(&mut self, function: u32, args: &[u32], most: usize) -> Result<u32, String> {
 +        const RETURN: u32 = 0xFFFF_FFF0;
 +        let saved = self.cpu.clone();
-+        let sp = (saved.regs[13].wrapping_sub(0x1000)) & !7;
++        // the game's own thread is the one w/ room on its stack: another's is a few KiB, and what's below it is the game's data
++        if self.kernel.current_thread != Some(0) {
++            if let Some(main) = self.kernel.threads.first().filter(|main| main.name == "main" && main.status != kernel::thread::ThreadStatus::Dead) {
++                main.context.restore_to(&mut self.cpu);
++            }
++        }
++        let sp = (self.cpu.regs[13].wrapping_sub(0x1000)) & !7;
 +        for (index, &arg) in args.iter().take(4).enumerate() {
 +            self.cpu.regs[index] = arg;
 +        }
