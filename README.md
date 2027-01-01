@@ -182,9 +182,10 @@ mouse and a finger work too. The game waits while it's open.
     adding halos. *Pixels* shows each of the 3DS's own pixels as a square.
   - **Brightness**: *Normal* is the game as it was made; +1 to +6 lift the dark and middle tones
     (black stays black, white stays white), -1 and -2 darken. Also in the Esc menu's settings.
-  - **Controls**: every key and controller button can be changed there. **Controller** puts A, B, X and Y
-    where a Nintendo, Xbox or PlayStation controller has them. **Pause** picks two controller buttons
-    that pause the game together (off until you pick them).
+  - **Controls**: every key and controller button can be changed there. **Controller layout** puts A, B, X and Y
+    where a Nintendo, Xbox or PlayStation controller has them, or on Auto only calls the buttons what your
+    controller calls them. **Pause** picks two controller buttons that pause the game together, and **Esc menu**
+    two that open the Esc menu (off until you pick them).
   - **On-screen messages**: how long they stay, their size, and the time between two.
 - **Test spots**: jump straight to any of the five giant battles, or warp to 16 areas (8 in the
   real world, 8 dream worlds) to check how the screens look there. They use the game's own
