@@ -7,7 +7,7 @@ This zip contains NO game files. You need your own decrypted copy of the game
 1. Double-click "Play Dream Team.exe".
 2. Pick your decrypted game (.cia, .3ds, .cci or .cxi).
 3. Pick its decrypted update (v1.1), or press Cancel to play without it.
-4. The first time, it recompiles the game into PC code (about 20 minutes).
+4. The first time, it recompiles the game into PC code (about 20 minutes, hours on a small PC).
    If gcc isn't installed, it offers to install it (MSYS2, about 500 MB).
    After that, every click goes straight to playing.
 

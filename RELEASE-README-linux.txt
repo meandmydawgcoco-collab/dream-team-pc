@@ -12,7 +12,7 @@ Zakuro's own folder the first time.
 1. Unpack it anywhere:   tar xzf dream-team-pc-linux-x64.tar.gz
 2. Run, with your own decrypted game and, if you like, its decrypted update:
      ./dream-team-pc-linux-x64/play-dream-team.sh /path/to/game.cia /path/to/update.cia
-3. The first time, it recompiles the game into PC code (about 20 minutes).
+3. The first time, it recompiles the game into PC code (about 20 minutes, hours on a small PC).
    After that the same command goes straight to playing.
 
 Where things go: the recompiled game in ~/.local/share/3dsrecomp, saves and
